@@ -113,6 +113,17 @@ docker build -t under2mb .
 docker run --rm -p 8000:8000 -e MAX_UPLOAD_MB=5120 under2mb
 ```
 
+## Run the test suite
+
+Install the development dependencies and run the same test command used by GitHub Actions:
+
+```bash
+pip install -r requirements-dev.txt
+pytest -q
+```
+
+The suite covers API input validation, public health/capabilities routes, upload/download metadata, filename sanitization, image conversion and pixel-budget handling, and format-specific processing behavior. GitHub Actions runs the suite on pushes and pull requests targeting `main`.
+
 ## Configuration
 
 - `MAX_UPLOAD_MB`: application-level video upload size limit (default 5120 in Render config).
