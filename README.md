@@ -50,6 +50,53 @@ Video uploads are streamed in 8 MiB chunks to temporary disk storage instead of 
 - Temporary processing files are not retained after processing. Do not upload sensitive files to a public instance.
 - Upload progress measures transfer to the server; it does not estimate encoding progress. Server-side video encoding can take additional time.
 
+
+## HTTP API reference
+
+### `GET /health`
+
+Returns a small JSON status response for uptime checks:
+
+```json
+{"status": "ok"}
+```
+
+### `GET /api/capabilities`
+
+Returns the formats and limits currently configured by the running service. Use this endpoint instead of hard-coding upload limits in an external client. The response includes image output formats, supported extensions, target sizes, upload caps, the image pixel budget, and whether video processing requires FFmpeg.
+
+### `POST /api/compress`
+
+Send a multipart form request with:
+
+| Field | Type | Accepted values | Default |
+|---|---|---|---|
+| `file` | File | A supported file with a supported extension | Required |
+| `target_mb` | Number | `0.5`, `1`, `2`, `5`, `10` | `2` |
+| `output_format` | Text | `original`, `jpeg`, `png` (images only) | `original` |
+
+Example: compress an image and convert it to JPEG:
+
+```bash
+curl -X POST http://localhost:8000/api/compress \
+  -F "file=@photo.png" \
+  -F "target_mb=2" \
+  -F "output_format=jpeg" \
+  --output photo.jpg
+```
+
+Successful responses return the file bytes and include `X-Output-Filename`, `X-Output-Size`, and `Content-Disposition` headers. The filename and media type reflect the actual converted format. Responses use `Cache-Control: no-store`.
+
+Common error responses:
+
+- `400`: unsupported target size/output format, empty upload, or conversion requested for a non-image.
+- `413`: configured upload or archive-expansion limit exceeded.
+- `415`: unsupported file extension.
+- `422`: damaged/unsupported input, image pixel limit exceeded, or the result cannot meet the selected target.
+- `503`: required media-processing dependency is unavailable.
+
+A successful HTTP response means the file is below the selected target; the API does not intentionally return an oversized result as a successful compression.
+
 ## Run locally
 
 Requires Python 3.11+ and FFmpeg/FFprobe installed on the system.
