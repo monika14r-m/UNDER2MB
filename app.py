@@ -6,7 +6,8 @@ from typing import Optional
 
 import fitz
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from PIL import Image, UnidentifiedImageError
 
@@ -567,12 +568,14 @@ async def compress(file: UploadFile = File(...), target_mb: float = Form(2.0), o
         await file.close()
         raise HTTPException(415, f"Format {ext or '(no extension)'} is not supported for format-preserving compression yet.")
 
-    # Large videos are streamed to temporary disk storage, not buffered in RAM.
+    # Large videos are written once to a short-lived work directory and returned as a file stream.
     if ext in VIDEO_EXTS:
+        import shutil
         import tempfile
-        with tempfile.TemporaryDirectory(prefix="under2mb-upload-") as tmp:
-            source = Path(tmp) / ("input" + ext)
-            output = Path(tmp) / ("compressed" + ext)
+        tmp = tempfile.mkdtemp(prefix="under2mb-video-")
+        source = Path(tmp) / ("input" + ext)
+        output = Path(tmp) / ("compressed" + ext)
+        try:
             uploaded = 0
             with source.open("wb") as destination:
                 while True:
@@ -581,58 +584,54 @@ async def compress(file: UploadFile = File(...), target_mb: float = Form(2.0), o
                         break
                     uploaded += len(chunk)
                     if uploaded > MAX_UPLOAD_BYTES:
-                        await file.close()
                         raise HTTPException(413, f"File exceeds the {MAX_UPLOAD_MB} MB video upload limit.")
                     destination.write(chunk)
             await file.close()
             if uploaded == 0:
                 raise HTTPException(400, "The uploaded file is empty.")
             if uploaded < target_bytes:
-                out = source.read_bytes()
+                output = source
             else:
                 try:
                     await run_in_threadpool(compress_video_file, source, output, ext, target_bytes)
-                    out = output.read_bytes()
                 except ValueError as exc:
                     raise HTTPException(422, str(exc)) from exc
                 except RuntimeError as exc:
                     raise HTTPException(503, str(exc)) from exc
-
-            if len(out) >= target_bytes:
+            output_size = output.stat().st_size
+            if output_size >= target_bytes:
                 target_label = "500 KB" if target_mb == 0.5 else f"{target_mb:g} MB"
-                raise HTTPException(422, f"Compressed video is {len(out) / 1048576:.2f} MB, still above the {target_label} target.")
+                raise HTTPException(422, f"Compressed video is {output_size / 1048576:.2f} MB, still above the {target_label} target.")
             media = {
                 ".mp4": "video/mp4", ".m4v": "video/x-m4v", ".mov": "video/quicktime",
                 ".mkv": "video/x-matroska", ".webm": "video/webm", ".avi": "video/x-msvideo",
             }.get(ext, "application/octet-stream")
-            safe_name = name
-            return Response(
-                content=out, media_type=media,
-                headers={
-                    "X-Output-Filename": name,
-                    "X-Output-Size": str(len(out)),
-                    "Content-Disposition": f'attachment; filename="{safe_name}"',
-                    "Cache-Control": "no-store",
-                }
+            return FileResponse(
+                path=output, media_type=media, filename=name,
+                headers={"X-Output-Filename": name, "X-Output-Size": str(output_size), "Cache-Control": "no-store"},
+                background=BackgroundTask(shutil.rmtree, tmp, ignore_errors=True),
             )
+        except Exception:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
 
     # MP3 is streamed to disk; other non-video formats remain memory-buffered.
     buffered_limit_bytes = min(MAX_UPLOAD_BYTES, MAX_BUFFERED_UPLOAD_BYTES)
     buffered_limit_mb = buffered_limit_bytes // (1024 * 1024)
     if ext == ".mp3":
+        import shutil
         import tempfile
-
-        with tempfile.TemporaryDirectory(prefix="under2mb-audio-") as tmp:
-            source = Path(tmp) / "input.mp3"
-            limit_detail = (
-                f"MP3 uploads are limited to {buffered_limit_mb} MB by the configured non-video upload cap."
-            )
+        tmp = tempfile.mkdtemp(prefix="under2mb-audio-")
+        source = Path(tmp) / "input.mp3"
+        limit_detail = (
+            f"MP3 uploads are limited to {buffered_limit_mb} MB by the configured non-video upload cap."
+        )
+        try:
             uploaded = await stream_upload_to_path(
                 file, source, buffered_limit_bytes, limit_detail=limit_detail
             )
             if uploaded == 0:
                 raise HTTPException(400, "The uploaded file is empty.")
-
             if uploaded < target_bytes:
                 output = source
             else:
@@ -642,7 +641,6 @@ async def compress(file: UploadFile = File(...), target_mb: float = Form(2.0), o
                     raise HTTPException(422, str(exc)) from exc
                 except RuntimeError as exc:
                     raise HTTPException(503, str(exc)) from exc
-
             output_size = output.stat().st_size
             if output_size >= target_bytes:
                 target_label = "500 KB" if target_mb == 0.5 else f"{target_mb:g} MB"
@@ -650,18 +648,18 @@ async def compress(file: UploadFile = File(...), target_mb: float = Form(2.0), o
                     422,
                     f"Compressed MP3 is {output_size / 1048576:.2f} MB, still above the {target_label} target.",
                 )
-            out = output.read_bytes()
-            safe_name = name
-            return Response(
-                content=out,
-                media_type="audio/mpeg",
+            return FileResponse(
+                path=output, media_type="audio/mpeg", filename=name,
                 headers={
                     "X-Output-Filename": name,
-                    "X-Output-Size": str(len(out)),
-                    "Content-Disposition": f'attachment; filename="{safe_name}"',
+                    "X-Output-Size": str(output_size),
                     "Cache-Control": "no-store",
                 },
+                background=BackgroundTask(shutil.rmtree, tmp, ignore_errors=True),
             )
+        except Exception:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
 
     data = await file.read(buffered_limit_bytes + 1)
     await file.close()
