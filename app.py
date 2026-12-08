@@ -6,7 +6,9 @@ from typing import Optional
 
 import fitz
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, Response
+from starlette.background import BackgroundTask
+from starlette.concurrency import run_in_threadpool
 from PIL import Image, UnidentifiedImageError
 
 
@@ -75,6 +77,36 @@ INDEX = r"""<!doctype html>
 <script>
 const MAXVIDEO_MB=__MAXVIDEO_MB__;
 const MAXBUFFERED_MB=__MAXBUFFERED_MB__;
+const MAX_CLIENT_PIXELS=__MAX_IMAGE_PIXELS_JS__;
+async function optimizeImageBeforeUpload(file,targetBytes){
+  const ext=file.name.toLowerCase().split('.').pop();
+  if(!['jpg','jpeg','png','webp'].includes(ext)||file.size<=targetBytes||file.size>80*1024*1024)return file;
+  let bitmap;
+  try{bitmap=await createImageBitmap(file)}catch{return file}
+  try{
+    if(bitmap.width*bitmap.height>MAX_CLIENT_PIXELS)return file;
+    const canvas=document.createElement('canvas');
+    const ctx=canvas.getContext('2d',{alpha:ext==='png'});
+    const mime=ext==='jpg'||ext==='jpeg'?'image/jpeg':ext==='webp'?'image/webp':'image/png';
+    const qualities=mime==='image/png'?[undefined]:[0.86,0.76,0.66,0.56,0.46,0.36];
+    const scales=[1,0.85,0.7,0.55,0.4,0.3];
+    let best=null;
+    for(const scale of scales){
+      canvas.width=Math.max(1,Math.round(bitmap.width*scale));
+      canvas.height=Math.max(1,Math.round(bitmap.height*scale));
+      ctx.clearRect(0,0,canvas.width,canvas.height);
+      ctx.drawImage(bitmap,0,0,canvas.width,canvas.height);
+      for(const quality of qualities){
+        const blob=await new Promise(resolve=>canvas.toBlob(resolve,mime,quality));
+        if(!blob)continue;
+        if(!best||blob.size<best.size)best=blob;
+        if(blob.size<targetBytes)return new File([blob],file.name,{type:mime,lastModified:file.lastModified});
+      }
+    }
+    return best&&best.size<file.size?new File([best],file.name,{type:mime,lastModified:file.lastModified}):file;
+  }finally{bitmap.close?.()}
+}
+
 const VIDEO_EXTS=new Set(['.mp4','.mov','.m4v','.mkv','.webm','.avi']);
 function uploadLimitFor(file){
   const dot=file.name.lastIndexOf('.');
@@ -94,15 +126,22 @@ function setFile(f){if(!f)return;selected=f;document.querySelector('#filename').
 function clearFile(){selected=null;fileInput.value='';picked.style.display='none';statusBox.className='status';progress.style.display='none'}
 document.querySelector('#choose').onclick=()=>fileInput.click();drop.onclick=e=>{if(e.target.id!=='choose')fileInput.click()};fileInput.onchange=()=>setFile(fileInput.files[0]);document.querySelector('#remove').onclick=clearFile;
 for(const ev of ['dragenter','dragover'])drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.add('over')});for(const ev of ['dragleave','drop'])drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.remove('over')});drop.addEventListener('drop',e=>setFile(e.dataTransfer.files[0]));
-document.querySelector('#compress').onclick=()=>{
+document.querySelector('#compress').onclick=async()=>{
 if(!selected)return;
 const uploadLimit=uploadLimitFor(selected);
 if(selected.size>uploadLimit.bytes){showStatus(`This file exceeds the ${uploadLimit.label} upload limit for this format.`,'bad');return}
 const btn=document.querySelector('#compress'),label=document.querySelector('#progressLabel');
 btn.disabled=true;progress.style.display='block';label.textContent='Preparing upload…';showStatus('Uploading your file…');
-const fd=new FormData();fd.append('file',selected);fd.append('target_mb',targetInput.value);fd.append('output_format',outputFormatInput.value);
+let uploadFile=selected;
+const targetBytes=Number(targetInput.value)*1048576;
+if(selected.type.startsWith('image/')&&selected.size>targetBytes){
+  label.textContent='Optimizing image locally before upload…';
+  try{uploadFile=await optimizeImageBeforeUpload(selected,targetBytes)}catch{uploadFile=selected}
+}
+const fd=new FormData();fd.append('file',uploadFile,selected.name);fd.append('target_mb',targetInput.value);fd.append('output_format',outputFormatInput.value);
 const xhr=new XMLHttpRequest();xhr.open('POST','/api/compress');xhr.responseType='blob';
-xhr.upload.onprogress=e=>{if(e.lengthComputable){const pct=Math.round(e.loaded/e.total*100);label.textContent=pct<100?`Uploading… ${pct}%`:'Upload complete — compressing on the server…';const bar=progress.querySelector('span');if(bar)bar.style.width=pct+'%'}};
+const uploadStarted=performance.now();
+xhr.upload.onprogress=e=>{if(e.lengthComputable){const pct=Math.round(e.loaded/e.total*100);const elapsed=Math.max(.25,(performance.now()-uploadStarted)/1000);const mbps=(e.loaded/1048576)/elapsed;const remaining=Math.max(0,(e.total-e.loaded)/1048576);const eta=mbps>0?Math.ceil(remaining/mbps):0;label.textContent=pct<100?`Uploading… ${pct}% · ${mbps.toFixed(1)} MB/s · ~${eta}s left`:'Upload complete — compressing on the server…';const bar=progress.querySelector('span');if(bar)bar.style.width=pct+'%'}};
 xhr.upload.onload=()=>{label.textContent='Upload complete — compressing on the server…';showStatus('Your file is uploaded. Compression is in progress…')};
 xhr.onload=async()=>{
 try{
@@ -162,6 +201,7 @@ def home():
         .replace("MAXVIDEO_LIMIT", video_limit_label)
         .replace("MAXBUFFERED_LIMIT", buffered_limit_label)
         .replace("__MAX_IMAGE_PIXELS__", f"{MAX_IMAGE_PIXELS:,}")
+        .replace("__MAX_IMAGE_PIXELS_JS__", str(MAX_IMAGE_PIXELS))
     )
     return HTMLResponse(page)
 
@@ -183,28 +223,49 @@ def load_image_with_pixel_limit(data: bytes) -> Image.Image:
         ) from exc
 
 
-def compress_image(data: bytes, ext: str) -> bytes:
-    img = load_image_with_pixel_limit(data)
+def compress_image(data: bytes, ext: str, target_bytes: Optional[int] = None) -> bytes:
+    """Compress while retaining the input image format; downscale only as needed."""
+    image = load_image_with_pixel_limit(data)
     fmt = IMAGE_FORMATS[ext]
-    output = io.BytesIO()
-    if fmt == "JPEG":
-        if img.mode not in ("RGB", "L"):
-            if "A" in img.getbands():
-                bg = Image.new("RGB", img.size, "white")
-                bg.paste(img, mask=img.getchannel("A"))
-                img = bg
+    if fmt == "JPEG" and image.mode not in ("RGB", "L"):
+        if "A" in image.getbands():
+            background = Image.new("RGB", image.size, "white")
+            background.paste(image, mask=image.getchannel("A"))
+            image = background
+        else:
+            image = image.convert("RGB")
+
+    scales = [1.0, 0.85, 0.70, 0.55, 0.40, 0.30, 0.20]
+    qualities = [84, 76, 68, 58, 48, 38] if fmt in {"JPEG", "WEBP"} else [None]
+    best = None
+    for scale in scales:
+        candidate = image if scale == 1.0 else image.resize(
+            (max(1, int(image.width * scale)), max(1, int(image.height * scale))),
+            Image.Resampling.LANCZOS,
+        )
+        for quality in qualities:
+            output = io.BytesIO()
+            if fmt == "JPEG":
+                candidate.save(output, format="JPEG", quality=quality, optimize=True, progressive=True)
+            elif fmt == "WEBP":
+                candidate.save(output, format="WEBP", quality=quality, method=5)
+            elif fmt == "PNG":
+                candidate.save(output, format="PNG", optimize=True, compress_level=9)
+            elif fmt == "TIFF":
+                candidate.save(output, format="TIFF", compression="tiff_lzw")
             else:
-                img = img.convert("RGB")
-        img.save(output, format=fmt, quality=82, optimize=True, progressive=True)
-    elif fmt == "PNG":
-        img.save(output, format=fmt, optimize=True, compress_level=9)
-    elif fmt == "WEBP":
-        img.save(output, format=fmt, quality=82, method=6)
-    elif fmt == "BMP":
-        img.save(output, format=fmt)
-    elif fmt == "TIFF":
-        img.save(output, format=fmt, compression="tiff_lzw")
-    return output.getvalue()
+                candidate.save(output, format="BMP")
+            result = output.getvalue()
+            if best is None or len(result) < len(best):
+                best = result
+            if target_bytes is None or len(result) < target_bytes:
+                return result
+    if target_bytes is not None:
+        raise ValueError(
+            f"This {fmt} image could not be reduced below {target_bytes / 1048576:.2f} MB "
+            "without changing its format. Choose a larger target or use JPG conversion."
+        )
+    return best or b""
 
 
 def convert_compress_image(data: bytes, output_format: str, target_bytes: int) -> bytes:
@@ -305,37 +366,41 @@ def compress_mp3_file(source: Path, target_bytes: int) -> Path:
     raise ValueError("MP3 was re-encoded at 128, 96, 64, 48 and 32 kbps but still could not reach the target size.")
 
 def compress_video_file(source: Path, output: Path, ext: str, target_bytes: int) -> Path:
-    """
-    Compress a video from disk instead of loading the source into RAM.
-    Bitrate is calculated from duration and target size, then reduced if necessary.
-    This is much more suitable for large uploads than repeatedly trying CRF settings.
-    """
+    """Use a small, target-driven encode ladder instead of up to twenty slow encodes."""
     import json
     import shutil
     import subprocess
 
-    ffmpeg = shutil.which("ffmpeg")
-    ffprobe = shutil.which("ffprobe")
+    ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
     if not ffmpeg or not ffprobe:
         raise RuntimeError("Video compression requires FFmpeg and FFprobe on the server.")
 
     probe = subprocess.run(
-        [ffprobe, "-v", "error", "-show_entries", "format=duration",
+        [ffprobe, "-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height",
          "-of", "json", str(source)],
-        capture_output=True, text=True, timeout=120, check=False
+        capture_output=True, text=True, timeout=90, check=False,
     )
     if probe.returncode != 0:
-        detail = (probe.stderr or "The video metadata could not be read.").strip()[-400:]
-        raise RuntimeError("Could not inspect this video: " + detail)
+        raise RuntimeError("Could not inspect this video: " + (probe.stderr or "Invalid video").strip()[-300:])
     try:
-        duration = float(json.loads(probe.stdout)["format"]["duration"])
-    except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
-        raise ValueError("The video duration could not be determined.") from exc
-    if not duration or duration <= 0:
+        metadata = json.loads(probe.stdout)
+        duration = float(metadata["format"]["duration"])
+        video_stream = next(stream for stream in metadata.get("streams", []) if stream.get("codec_type") == "video")
+        source_height = int(video_stream.get("height", 720))
+        has_audio = any(stream.get("codec_type") == "audio" for stream in metadata.get("streams", []))
+    except (ValueError, KeyError, TypeError, StopIteration, json.JSONDecodeError) as exc:
+        raise ValueError("The video duration or video stream could not be determined.") from exc
+    if duration <= 0:
         raise ValueError("The video has no valid duration.")
 
-    # Keep room for container overhead and variable bitrate peaks.
-    total_budget_bps = max(24000, int((target_bytes * 8 * 0.88) / duration))
+    # Reserve 10% for container overhead. Reject impossible targets before encoding.
+    total_bps = int((target_bytes * 8 * 0.90) / duration)
+    if total_bps < 12000:
+        raise ValueError(
+            "This clip is too long for the selected size target. Choose 5 or 10 MB, "
+            "or trim the video before uploading."
+        )
+
     if ext == ".webm":
         video_codec, audio_codec = "libvpx-vp9", "libopus"
     elif ext == ".avi":
@@ -343,72 +408,112 @@ def compress_video_file(source: Path, output: Path, ext: str, target_bytes: int)
     else:
         video_codec, audio_codec = "libx264", "aac"
 
-    # Lower audio rate first, then scale down if the duration makes the target tight.
-    audio_rates = [32000, 24000, 16000, 0]
-    max_heights = [720, 480, 360, 240, 144]
+    # At most three passes: avoid the old 20-pass ladder that could run for hours.
+    attempts = [
+        (min(720, source_height), 24000 if has_audio else 0),
+        (min(480, source_height), 16000 if has_audio else 0),
+        (min(360, source_height), 0),
+    ]
     last_error = ""
-
-    for audio_bps in audio_rates:
-        video_bps = total_budget_bps - audio_bps
+    timeout = max(180, min(900, int(duration * 3 + 120)))
+    for max_height, audio_bps in attempts:
+        video_bps = total_bps - audio_bps
         if video_bps < 8000:
             continue
-        for max_height in max_heights:
-            vf = (
-                f"scale='trunc(iw*min(1,{max_height}/ih)/2)*2':"
-                f"'trunc(ih*min(1,{max_height}/ih)/2)*2'"
-            )
-            command = [
-                ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-                "-i", str(source), "-map", "0:v:0", "-map", "0:a:0?",
-                "-vf", vf, "-c:v", video_codec, "-b:v", str(video_bps),
-                "-maxrate", str(max(video_bps, 8000)), "-bufsize", str(max(video_bps * 2, 16000)),
-                "-threads", "2",
-            ]
-            if ext == ".webm":
-                command += ["-deadline", "realtime", "-cpu-used", "6", "-row-mt", "1"]
-            elif ext == ".avi":
-                command += ["-qmin", "2", "-qmax", "31"]
-            else:
-                command += ["-preset", "veryfast", "-pix_fmt", "yuv420p"]
-            if audio_bps:
-                command += ["-c:a", audio_codec, "-b:a", str(audio_bps)]
-            else:
-                command += ["-an"]
-            command += ["-map_metadata", "0"]
-            if ext in {".mp4", ".m4v", ".mov"}:
-                command += ["-movflags", "+faststart"]
-            command.append(str(output))
-            try:
-                result = subprocess.run(
-                    command, capture_output=True, text=True, timeout=1800, check=False
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise RuntimeError(
-                    "Video compression exceeded the 30-minute processing limit. "
-                    "Try a shorter video or choose a larger target size."
-                ) from exc
-            if result.returncode != 0 or not output.exists() or output.stat().st_size == 0:
-                last_error = (result.stderr or "FFmpeg could not encode this video.").strip()[-500:]
-                continue
-            if output.stat().st_size < target_bytes:
-                return output
+        output.unlink(missing_ok=True)
+        vf = (
+            f"scale='trunc(iw*min(1,{max_height}/ih)/2)*2':"
+            f"'trunc(ih*min(1,{max_height}/ih)/2)*2'"
+        )
+        command = [
+            ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+            "-i", str(source), "-map", "0:v:0", "-map", "0:a:0?",
+            "-vf", vf, "-c:v", video_codec, "-b:v", str(video_bps),
+            "-maxrate", str(video_bps), "-bufsize", str(max(video_bps * 2, 16000)),
+            "-threads", "0",
+        ]
+        if ext == ".webm":
+            command += ["-deadline", "realtime", "-cpu-used", "6", "-row-mt", "1"]
+        elif ext == ".avi":
+            command += ["-qmin", "2", "-qmax", "31"]
+        else:
+            command += ["-preset", "ultrafast", "-pix_fmt", "yuv420p"]
+        if audio_bps:
+            command += ["-c:a", audio_codec, "-b:a", str(audio_bps)]
+        else:
+            command += ["-an"]
+        command += ["-map_metadata", "0"]
+        if ext in {".mp4", ".m4v", ".mov"}:
+            command += ["-movflags", "+faststart"]
+        command.append(str(output))
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
+        except subprocess.TimeoutExpired as exc:
             output.unlink(missing_ok=True)
-
+            raise RuntimeError(
+                f"Video compression exceeded the {timeout // 60}-minute processing limit. "
+                "Try a shorter clip or a larger target."
+            ) from exc
+        if result.returncode != 0 or not output.exists() or output.stat().st_size == 0:
+            last_error = (result.stderr or "FFmpeg could not encode this video.").strip()[-400:]
+            continue
+        if output.stat().st_size < target_bytes:
+            return output
+        last_error = f"Encode was {output.stat().st_size / 1048576:.2f} MB, above target."
+    output.unlink(missing_ok=True)
     if last_error:
-        raise RuntimeError("FFmpeg could not process this video: " + last_error)
-    raise ValueError(
-        "This video is too long or complex to fit under the selected size target. "
-        "Choose a larger target (5 or 10 MB), or use a shorter clip. "
-        "A 2 MB target is not realistic for every video, especially long clips."
-    )
+        raise ValueError(
+            "The fast compression attempts could not meet the selected target. "
+            + last_error + " Choose a larger target or trim the clip."
+        )
+    raise ValueError("This video cannot fit the selected size target. Choose a larger target or trim the clip.")
 
-def compress_pdf(data: bytes) -> bytes:
-    doc = fitz.open(stream=data, filetype="pdf")
+
+def compress_pdf(data: bytes, target_bytes: Optional[int] = None) -> bytes:
+    """Optimize a PDF; when needed, rewrite oversized embedded images at lower DPI/quality."""
+    document = fitz.open(stream=data, filetype="pdf")
     try:
-        out = doc.tobytes(garbage=4, deflate=True, clean=True, deflate_images=True, deflate_fonts=True)
+        optimized = document.tobytes(
+            garbage=4, deflate=True, clean=True, deflate_images=True, deflate_fonts=True
+        )
     finally:
-        doc.close()
-    return out
+        document.close()
+    if target_bytes is None or len(optimized) < target_bytes:
+        return optimized
+
+    best = optimized
+    # PyMuPDF rewrites image streams while preserving text, vector content and page geometry.
+    # Use a short quality ladder to avoid repeatedly rasterizing entire PDF pages.
+    profiles = [(300, 150, 72), (220, 120, 62), (150, 100, 52), (120, 72, 42)]
+    for dpi_threshold, dpi_target, quality in profiles:
+        candidate_doc = fitz.open(stream=data, filetype="pdf")
+        try:
+            if hasattr(candidate_doc, "rewrite_images"):
+                candidate_doc.rewrite_images(
+                    dpi_threshold=dpi_threshold,
+                    dpi_target=dpi_target,
+                    quality=quality,
+                    lossy=True,
+                    lossless=True,
+                    bitonal=True,
+                    color=True,
+                    gray=True,
+                )
+            else:
+                # Older PyMuPDF fallback: leave the optimized PDF unchanged rather than
+                # risk rewriting page content with an unsupported API.
+                break
+            candidate = candidate_doc.tobytes(
+                garbage=4, deflate=True, clean=True, deflate_images=True, deflate_fonts=True
+            )
+        finally:
+            candidate_doc.close()
+        if len(candidate) < len(best):
+            best = candidate
+        if len(best) < target_bytes:
+            return best
+    return best
+
 
 def repack_office(data: bytes) -> bytes:
     """Repack an Office ZIP while bounding archive expansion and entry count."""
@@ -484,12 +589,14 @@ async def compress(file: UploadFile = File(...), target_mb: float = Form(2.0), o
         await file.close()
         raise HTTPException(415, f"Format {ext or '(no extension)'} is not supported for format-preserving compression yet.")
 
-    # Large videos are streamed to temporary disk storage, not buffered in RAM.
+    # Large videos are written once to a short-lived work directory and returned as a file stream.
     if ext in VIDEO_EXTS:
+        import shutil
         import tempfile
-        with tempfile.TemporaryDirectory(prefix="under2mb-upload-") as tmp:
-            source = Path(tmp) / ("input" + ext)
-            output = Path(tmp) / ("compressed" + ext)
+        tmp = tempfile.mkdtemp(prefix="under2mb-video-")
+        source = Path(tmp) / ("input" + ext)
+        output = Path(tmp) / ("compressed" + ext)
+        try:
             uploaded = 0
             with source.open("wb") as destination:
                 while True:
@@ -498,68 +605,63 @@ async def compress(file: UploadFile = File(...), target_mb: float = Form(2.0), o
                         break
                     uploaded += len(chunk)
                     if uploaded > MAX_UPLOAD_BYTES:
-                        await file.close()
                         raise HTTPException(413, f"File exceeds the {MAX_UPLOAD_MB} MB video upload limit.")
                     destination.write(chunk)
             await file.close()
             if uploaded == 0:
                 raise HTTPException(400, "The uploaded file is empty.")
             if uploaded < target_bytes:
-                out = source.read_bytes()
+                output = source
             else:
                 try:
-                    compress_video_file(source, output, ext, target_bytes)
-                    out = output.read_bytes()
+                    await run_in_threadpool(compress_video_file, source, output, ext, target_bytes)
                 except ValueError as exc:
                     raise HTTPException(422, str(exc)) from exc
                 except RuntimeError as exc:
                     raise HTTPException(503, str(exc)) from exc
-
-            if len(out) >= target_bytes:
+            output_size = output.stat().st_size
+            if output_size >= target_bytes:
                 target_label = "500 KB" if target_mb == 0.5 else f"{target_mb:g} MB"
-                raise HTTPException(422, f"Compressed video is {len(out) / 1048576:.2f} MB, still above the {target_label} target.")
+                raise HTTPException(422, f"Compressed video is {output_size / 1048576:.2f} MB, still above the {target_label} target.")
             media = {
                 ".mp4": "video/mp4", ".m4v": "video/x-m4v", ".mov": "video/quicktime",
                 ".mkv": "video/x-matroska", ".webm": "video/webm", ".avi": "video/x-msvideo",
             }.get(ext, "application/octet-stream")
-            safe_name = name
-            return Response(
-                content=out, media_type=media,
-                headers={
-                    "X-Output-Filename": name,
-                    "X-Output-Size": str(len(out)),
-                    "Content-Disposition": f'attachment; filename="{safe_name}"',
-                    "Cache-Control": "no-store",
-                }
+            return FileResponse(
+                path=output, media_type=media, filename=name,
+                headers={"X-Output-Filename": name, "X-Output-Size": str(output_size), "Cache-Control": "no-store"},
+                background=BackgroundTask(shutil.rmtree, tmp, ignore_errors=True),
             )
+        except Exception:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
 
     # MP3 is streamed to disk; other non-video formats remain memory-buffered.
     buffered_limit_bytes = min(MAX_UPLOAD_BYTES, MAX_BUFFERED_UPLOAD_BYTES)
     buffered_limit_mb = buffered_limit_bytes // (1024 * 1024)
     if ext == ".mp3":
+        import shutil
         import tempfile
-
-        with tempfile.TemporaryDirectory(prefix="under2mb-audio-") as tmp:
-            source = Path(tmp) / "input.mp3"
-            limit_detail = (
-                f"MP3 uploads are limited to {buffered_limit_mb} MB by the configured non-video upload cap."
-            )
+        tmp = tempfile.mkdtemp(prefix="under2mb-audio-")
+        source = Path(tmp) / "input.mp3"
+        limit_detail = (
+            f"MP3 uploads are limited to {buffered_limit_mb} MB by the configured non-video upload cap."
+        )
+        try:
             uploaded = await stream_upload_to_path(
                 file, source, buffered_limit_bytes, limit_detail=limit_detail
             )
             if uploaded == 0:
                 raise HTTPException(400, "The uploaded file is empty.")
-
             if uploaded < target_bytes:
                 output = source
             else:
                 try:
-                    output = compress_mp3_file(source, target_bytes)
+                    output = await run_in_threadpool(compress_mp3_file, source, target_bytes)
                 except ValueError as exc:
                     raise HTTPException(422, str(exc)) from exc
                 except RuntimeError as exc:
                     raise HTTPException(503, str(exc)) from exc
-
             output_size = output.stat().st_size
             if output_size >= target_bytes:
                 target_label = "500 KB" if target_mb == 0.5 else f"{target_mb:g} MB"
@@ -567,18 +669,18 @@ async def compress(file: UploadFile = File(...), target_mb: float = Form(2.0), o
                     422,
                     f"Compressed MP3 is {output_size / 1048576:.2f} MB, still above the {target_label} target.",
                 )
-            out = output.read_bytes()
-            safe_name = name
-            return Response(
-                content=out,
-                media_type="audio/mpeg",
+            return FileResponse(
+                path=output, media_type="audio/mpeg", filename=name,
                 headers={
                     "X-Output-Filename": name,
-                    "X-Output-Size": str(len(out)),
-                    "Content-Disposition": f'attachment; filename="{safe_name}"',
+                    "X-Output-Size": str(output_size),
                     "Cache-Control": "no-store",
                 },
+                background=BackgroundTask(shutil.rmtree, tmp, ignore_errors=True),
             )
+        except Exception:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
 
     data = await file.read(buffered_limit_bytes + 1)
     await file.close()
@@ -600,7 +702,7 @@ async def compress(file: UploadFile = File(...), target_mb: float = Form(2.0), o
         out = data
     elif input_ext in IMAGE_FORMATS:
         try:
-            out = compress_image(data, input_ext)
+            out = await run_in_threadpool(compress_image, data, input_ext, target_bytes)
         except (UnidentifiedImageError, OSError, ValueError) as exc:
             detail = str(exc) if isinstance(exc, ValueError) else "This image could not be processed. The file may be damaged or unsupported."
             raise HTTPException(422, detail) from exc
@@ -613,7 +715,7 @@ async def compress(file: UploadFile = File(...), target_mb: float = Form(2.0), o
             raise HTTPException(503, str(exc)) from exc
     elif ext == ".pdf":
         try:
-            out = compress_pdf(data)
+            out = await run_in_threadpool(compress_pdf, data, target_bytes)
         except Exception as exc:
             raise HTTPException(422, "This PDF could not be optimized. It may be damaged, encrypted, or unsupported.") from exc
     elif ext in OFFICE_EXTS:

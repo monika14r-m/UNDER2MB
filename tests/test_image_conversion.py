@@ -3,6 +3,7 @@ import unittest
 from unittest.mock import patch
 
 from PIL import Image
+import fitz
 
 import app as service
 from app import convert_compress_image
@@ -51,6 +52,33 @@ class ImageConversionTests(unittest.TestCase):
         ):
             with self.assertRaisesRegex(ValueError, "100-pixel processing limit"):
                 service.compress_image(source, ".png")
+
+    def test_format_preserving_jpeg_compression_can_reach_a_strict_target(self):
+        image = Image.effect_noise((1600, 1200), 60).convert("RGB")
+        source_buffer = io.BytesIO()
+        image.save(source_buffer, format="JPEG", quality=96)
+        source = source_buffer.getvalue()
+        target = 180 * 1024
+        result = service.compress_image(source, ".jpg", target)
+        self.assertLess(len(result), target)
+        with Image.open(io.BytesIO(result)) as output:
+            self.assertEqual(output.format, "JPEG")
+
+    def test_pdf_compression_downsamples_embedded_raster_images_to_target(self):
+        image = Image.effect_noise((1600, 1200), 70).convert("RGB")
+        image_buffer = io.BytesIO()
+        image.save(image_buffer, format="PNG")
+        document = fitz.open()
+        page = document.new_page(width=600, height=450)
+        page.insert_image(page.rect, stream=image_buffer.getvalue())
+        source = document.tobytes()
+        document.close()
+
+        target = 500 * 1024
+        result = service.compress_pdf(source, target)
+        self.assertLess(len(result), target)
+        with fitz.open(stream=result, filetype="pdf") as restored:
+            self.assertEqual(restored.page_count, 1)
 
     def test_conversion_respects_target_or_fails(self):
         source = make_image("PNG", size=(1200, 900))
