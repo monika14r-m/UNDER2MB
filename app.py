@@ -470,66 +470,49 @@ def compress_video_file(source: Path, output: Path, ext: str, target_bytes: int)
 
 
 def compress_pdf(data: bytes, target_bytes: Optional[int] = None) -> bytes:
-    """Optimize a PDF and downsample embedded raster images when a target is supplied."""
-    original = fitz.open(stream=data, filetype="pdf")
+    """Optimize a PDF; when needed, rewrite oversized embedded images at lower DPI/quality."""
+    document = fitz.open(stream=data, filetype="pdf")
     try:
-        optimized = original.tobytes(
+        optimized = document.tobytes(
             garbage=4, deflate=True, clean=True, deflate_images=True, deflate_fonts=True
         )
-        if target_bytes is None or len(optimized) < target_bytes:
-            return optimized
-        image_xrefs = set()
-        for page in original:
-            for image_info in page.get_images(full=True):
-                xref = image_info[0]
-                smask = image_info[1] if len(image_info) > 1 else 0
-                if xref > 0 and not smask:
-                    image_xrefs.add(xref)
-        if not image_xrefs:
-            return optimized
-        original.close()
-        best = optimized
-        for scale, quality in [(0.75, 72), (0.55, 62), (0.40, 52)]:
-            doc = fitz.open(stream=data, filetype="pdf")
-            try:
-                for page in doc:
-                    for info in page.get_images(full=True):
-                        xref = info[0]
-                        if xref not in image_xrefs:
-                            continue
-                        extracted = doc.extract_image(xref)
-                        if not extracted or not extracted.get("image"):
-                            continue
-                        try:
-                            with Image.open(io.BytesIO(extracted["image"])) as source:
-                                if source.width * source.height > MAX_IMAGE_PIXELS:
-                                    continue
-                                source.load()
-                                resized = source.convert("RGB")
-                                resized.thumbnail(
-                                    (max(1, int(source.width * scale)), max(1, int(source.height * scale))),
-                                    Image.Resampling.LANCZOS,
-                                )
-                                buffer = io.BytesIO()
-                                resized.save(buffer, format="JPEG", quality=quality, optimize=True)
-                                page.replace_image(xref, stream=buffer.getvalue())
-                        except (OSError, ValueError):
-                            continue
-                candidate = doc.tobytes(
-                    garbage=4, deflate=True, clean=True, deflate_images=True, deflate_fonts=True
-                )
-            finally:
-                doc.close()
-            if len(candidate) < len(best):
-                best = candidate
-            if len(best) < target_bytes:
-                return best
-        return best
     finally:
+        document.close()
+    if target_bytes is None or len(optimized) < target_bytes:
+        return optimized
+
+    best = optimized
+    # PyMuPDF rewrites image streams while preserving text, vector content and page geometry.
+    # Use a short quality ladder to avoid repeatedly rasterizing entire PDF pages.
+    profiles = [(300, 150, 72), (220, 120, 62), (150, 100, 52), (120, 72, 42)]
+    for dpi_threshold, dpi_target, quality in profiles:
+        candidate_doc = fitz.open(stream=data, filetype="pdf")
         try:
-            original.close()
-        except Exception:
-            pass
+            if hasattr(candidate_doc, "rewrite_images"):
+                candidate_doc.rewrite_images(
+                    dpi_threshold=dpi_threshold,
+                    dpi_target=dpi_target,
+                    quality=quality,
+                    lossy=True,
+                    lossless=True,
+                    bitonal=True,
+                    color=True,
+                    gray=True,
+                )
+            else:
+                # Older PyMuPDF fallback: leave the optimized PDF unchanged rather than
+                # risk rewriting page content with an unsupported API.
+                break
+            candidate = candidate_doc.tobytes(
+                garbage=4, deflate=True, clean=True, deflate_images=True, deflate_fonts=True
+            )
+        finally:
+            candidate_doc.close()
+        if len(candidate) < len(best):
+            best = candidate
+        if len(best) < target_bytes:
+            return best
+    return best
 
 
 def repack_office(data: bytes) -> bytes:
