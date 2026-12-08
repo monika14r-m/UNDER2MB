@@ -12,11 +12,14 @@ A FastAPI file compressor that attempts to reduce supported files to a chosen ta
 
 ## Features
 
-- Live upload progress in the browser, followed by a separate server-side compression status.
+- Live upload progress with measured throughput and estimated remaining transfer time, followed by a separate server-side compression status.
+- Large JPG, PNG, and WebP images are pre-optimized in the browser before transfer when the browser can safely decode them; the server still verifies the final output size.
+- Large video encodes use a bounded three-attempt bitrate/resolution ladder instead of the previous potentially 20-encode loop. CPU-heavy encoding runs outside the async request event loop.
+- Large video and MP3 downloads are streamed from temporary files instead of loading the entire compressed output into application memory.
 - Health endpoint at `/health` for deployment health checks.
 - Capabilities endpoint at `/api/capabilities` listing supported formats, target sizes, and configured upload limit.
-- Large video uploads are streamed to temporary disk storage in 8 MiB chunks. MP3 uploads are streamed in 1 MiB chunks and re-encoded from disk; only the final target-bounded output is buffered for the response.
-- Images, PDFs, and Office files retain a separate in-memory upload limit; Office ZIP archives are protected against excessive expansion and entry counts.
+- Large video uploads are written to temporary disk storage in 8 MiB chunks. MP3 uploads are streamed in 1 MiB chunks and re-encoded from disk. Compressed video/audio responses are streamed from disk and temporary files are removed after the response completes.
+- Images, PDFs, and Office files retain a separate in-memory upload limit; Office ZIP archives are protected against excessive expansion and entry counts. Format-preserving JPG/WebP/PNG/TIFF/BMP processing now attempts progressively smaller image dimensions (and quality where the format supports it) to meet the selected target; PDF optimization can downsample embedded raster images when necessary.
 
 ## Runtime architecture and deployment
 
@@ -46,7 +49,7 @@ Video uploads are streamed in 8 MiB chunks to temporary disk storage instead of 
 - Video compression is lossy and may reduce visual/audio quality.
 - Not every video can fit under 2 MB. Duration and complexity matter; select 5 MB or 10 MB, or use a shorter clip if compression cannot meet the target.
 - Large uploads can still be blocked by the hosting provider, reverse proxy, browser connection, temporary disk capacity, or memory/CPU limits before the application sees them.
-- The included Render free plan has limited CPU/RAM and is not ideal for large video processing. A configured 5 GB application limit does not guarantee the hosting platform can accept or process 5 GB requests.
+- The included Render configuration may run on constrained resources. A configured 5 GB application limit does not guarantee the hosting platform can accept or process 5 GB requests. Browser-side image optimization reduces transfer volume for supported images, but video/PDF/Office uploads still depend on the user's network and host ingress. True large-file acceleration requires direct multipart uploads to object storage (for example, S3/R2) and a separate worker; this repository does not yet include cloud credentials or a configured object-storage account.
 - Temporary processing files are not retained after processing. Do not upload sensitive files to a public instance.
 - Upload progress measures transfer to the server; it does not estimate encoding progress. Server-side video encoding can take additional time.
 
