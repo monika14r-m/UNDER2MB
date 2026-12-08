@@ -7,6 +7,7 @@ from typing import Optional
 import fitz
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse, Response
+from starlette.concurrency import run_in_threadpool
 from PIL import Image, UnidentifiedImageError
 
 
@@ -183,28 +184,49 @@ def load_image_with_pixel_limit(data: bytes) -> Image.Image:
         ) from exc
 
 
-def compress_image(data: bytes, ext: str) -> bytes:
-    img = load_image_with_pixel_limit(data)
+def compress_image(data: bytes, ext: str, target_bytes: Optional[int] = None) -> bytes:
+    """Compress while retaining the input image format; downscale only as needed."""
+    image = load_image_with_pixel_limit(data)
     fmt = IMAGE_FORMATS[ext]
-    output = io.BytesIO()
-    if fmt == "JPEG":
-        if img.mode not in ("RGB", "L"):
-            if "A" in img.getbands():
-                bg = Image.new("RGB", img.size, "white")
-                bg.paste(img, mask=img.getchannel("A"))
-                img = bg
+    if fmt == "JPEG" and image.mode not in ("RGB", "L"):
+        if "A" in image.getbands():
+            background = Image.new("RGB", image.size, "white")
+            background.paste(image, mask=image.getchannel("A"))
+            image = background
+        else:
+            image = image.convert("RGB")
+
+    scales = [1.0, 0.85, 0.70, 0.55, 0.40, 0.30, 0.20]
+    qualities = [84, 76, 68, 58, 48, 38] if fmt in {"JPEG", "WEBP"} else [None]
+    best = None
+    for scale in scales:
+        candidate = image if scale == 1.0 else image.resize(
+            (max(1, int(image.width * scale)), max(1, int(image.height * scale))),
+            Image.Resampling.LANCZOS,
+        )
+        for quality in qualities:
+            output = io.BytesIO()
+            if fmt == "JPEG":
+                candidate.save(output, format="JPEG", quality=quality, optimize=True, progressive=True)
+            elif fmt == "WEBP":
+                candidate.save(output, format="WEBP", quality=quality, method=5)
+            elif fmt == "PNG":
+                candidate.save(output, format="PNG", optimize=True, compress_level=9)
+            elif fmt == "TIFF":
+                candidate.save(output, format="TIFF", compression="tiff_lzw")
             else:
-                img = img.convert("RGB")
-        img.save(output, format=fmt, quality=82, optimize=True, progressive=True)
-    elif fmt == "PNG":
-        img.save(output, format=fmt, optimize=True, compress_level=9)
-    elif fmt == "WEBP":
-        img.save(output, format=fmt, quality=82, method=6)
-    elif fmt == "BMP":
-        img.save(output, format=fmt)
-    elif fmt == "TIFF":
-        img.save(output, format=fmt, compression="tiff_lzw")
-    return output.getvalue()
+                candidate.save(output, format="BMP")
+            result = output.getvalue()
+            if best is None or len(result) < len(best):
+                best = result
+            if target_bytes is None or len(result) < target_bytes:
+                return result
+    if target_bytes is not None:
+        raise ValueError(
+            f"This {fmt} image could not be reduced below {target_bytes / 1048576:.2f} MB "
+            "without changing its format. Choose a larger target or use JPG conversion."
+        )
+    return best or b""
 
 
 def convert_compress_image(data: bytes, output_format: str, target_bytes: int) -> bytes:
@@ -305,37 +327,41 @@ def compress_mp3_file(source: Path, target_bytes: int) -> Path:
     raise ValueError("MP3 was re-encoded at 128, 96, 64, 48 and 32 kbps but still could not reach the target size.")
 
 def compress_video_file(source: Path, output: Path, ext: str, target_bytes: int) -> Path:
-    """
-    Compress a video from disk instead of loading the source into RAM.
-    Bitrate is calculated from duration and target size, then reduced if necessary.
-    This is much more suitable for large uploads than repeatedly trying CRF settings.
-    """
+    """Use a small, target-driven encode ladder instead of up to twenty slow encodes."""
     import json
     import shutil
     import subprocess
 
-    ffmpeg = shutil.which("ffmpeg")
-    ffprobe = shutil.which("ffprobe")
+    ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
     if not ffmpeg or not ffprobe:
         raise RuntimeError("Video compression requires FFmpeg and FFprobe on the server.")
 
     probe = subprocess.run(
-        [ffprobe, "-v", "error", "-show_entries", "format=duration",
+        [ffprobe, "-v", "error", "-show_entries", "format=duration:stream=codec_type,width,height",
          "-of", "json", str(source)],
-        capture_output=True, text=True, timeout=120, check=False
+        capture_output=True, text=True, timeout=90, check=False,
     )
     if probe.returncode != 0:
-        detail = (probe.stderr or "The video metadata could not be read.").strip()[-400:]
-        raise RuntimeError("Could not inspect this video: " + detail)
+        raise RuntimeError("Could not inspect this video: " + (probe.stderr or "Invalid video").strip()[-300:])
     try:
-        duration = float(json.loads(probe.stdout)["format"]["duration"])
-    except (ValueError, KeyError, TypeError, json.JSONDecodeError) as exc:
-        raise ValueError("The video duration could not be determined.") from exc
-    if not duration or duration <= 0:
+        metadata = json.loads(probe.stdout)
+        duration = float(metadata["format"]["duration"])
+        video_stream = next(stream for stream in metadata.get("streams", []) if stream.get("codec_type") == "video")
+        source_height = int(video_stream.get("height", 720))
+        has_audio = any(stream.get("codec_type") == "audio" for stream in metadata.get("streams", []))
+    except (ValueError, KeyError, TypeError, StopIteration, json.JSONDecodeError) as exc:
+        raise ValueError("The video duration or video stream could not be determined.") from exc
+    if duration <= 0:
         raise ValueError("The video has no valid duration.")
 
-    # Keep room for container overhead and variable bitrate peaks.
-    total_budget_bps = max(24000, int((target_bytes * 8 * 0.88) / duration))
+    # Reserve 10% for container overhead. Reject impossible targets before encoding.
+    total_bps = int((target_bytes * 8 * 0.90) / duration)
+    if total_bps < 12000:
+        raise ValueError(
+            "This clip is too long for the selected size target. Choose 5 or 10 MB, "
+            "or trim the video before uploading."
+        )
+
     if ext == ".webm":
         video_codec, audio_codec = "libvpx-vp9", "libopus"
     elif ext == ".avi":
@@ -343,72 +369,129 @@ def compress_video_file(source: Path, output: Path, ext: str, target_bytes: int)
     else:
         video_codec, audio_codec = "libx264", "aac"
 
-    # Lower audio rate first, then scale down if the duration makes the target tight.
-    audio_rates = [32000, 24000, 16000, 0]
-    max_heights = [720, 480, 360, 240, 144]
+    # At most three passes: avoid the old 20-pass ladder that could run for hours.
+    attempts = [
+        (min(720, source_height), 24000 if has_audio else 0),
+        (min(480, source_height), 16000 if has_audio else 0),
+        (min(360, source_height), 0),
+    ]
     last_error = ""
-
-    for audio_bps in audio_rates:
-        video_bps = total_budget_bps - audio_bps
+    timeout = max(180, min(900, int(duration * 3 + 120)))
+    for max_height, audio_bps in attempts:
+        video_bps = total_bps - audio_bps
         if video_bps < 8000:
             continue
-        for max_height in max_heights:
-            vf = (
-                f"scale='trunc(iw*min(1,{max_height}/ih)/2)*2':"
-                f"'trunc(ih*min(1,{max_height}/ih)/2)*2'"
-            )
-            command = [
-                ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
-                "-i", str(source), "-map", "0:v:0", "-map", "0:a:0?",
-                "-vf", vf, "-c:v", video_codec, "-b:v", str(video_bps),
-                "-maxrate", str(max(video_bps, 8000)), "-bufsize", str(max(video_bps * 2, 16000)),
-                "-threads", "2",
-            ]
-            if ext == ".webm":
-                command += ["-deadline", "realtime", "-cpu-used", "6", "-row-mt", "1"]
-            elif ext == ".avi":
-                command += ["-qmin", "2", "-qmax", "31"]
-            else:
-                command += ["-preset", "veryfast", "-pix_fmt", "yuv420p"]
-            if audio_bps:
-                command += ["-c:a", audio_codec, "-b:a", str(audio_bps)]
-            else:
-                command += ["-an"]
-            command += ["-map_metadata", "0"]
-            if ext in {".mp4", ".m4v", ".mov"}:
-                command += ["-movflags", "+faststart"]
-            command.append(str(output))
-            try:
-                result = subprocess.run(
-                    command, capture_output=True, text=True, timeout=1800, check=False
-                )
-            except subprocess.TimeoutExpired as exc:
-                raise RuntimeError(
-                    "Video compression exceeded the 30-minute processing limit. "
-                    "Try a shorter video or choose a larger target size."
-                ) from exc
-            if result.returncode != 0 or not output.exists() or output.stat().st_size == 0:
-                last_error = (result.stderr or "FFmpeg could not encode this video.").strip()[-500:]
-                continue
-            if output.stat().st_size < target_bytes:
-                return output
+        output.unlink(missing_ok=True)
+        vf = (
+            f"scale='trunc(iw*min(1,{max_height}/ih)/2)*2':"
+            f"'trunc(ih*min(1,{max_height}/ih)/2)*2'"
+        )
+        command = [
+            ffmpeg, "-nostdin", "-hide_banner", "-loglevel", "error", "-y",
+            "-i", str(source), "-map", "0:v:0", "-map", "0:a:0?",
+            "-vf", vf, "-c:v", video_codec, "-b:v", str(video_bps),
+            "-maxrate", str(video_bps), "-bufsize", str(max(video_bps * 2, 16000)),
+            "-threads", "0",
+        ]
+        if ext == ".webm":
+            command += ["-deadline", "realtime", "-cpu-used", "6", "-row-mt", "1"]
+        elif ext == ".avi":
+            command += ["-qmin", "2", "-qmax", "31"]
+        else:
+            command += ["-preset", "ultrafast", "-pix_fmt", "yuv420p"]
+        if audio_bps:
+            command += ["-c:a", audio_codec, "-b:a", str(audio_bps)]
+        else:
+            command += ["-an"]
+        command += ["-map_metadata", "0"]
+        if ext in {".mp4", ".m4v", ".mov"}:
+            command += ["-movflags", "+faststart"]
+        command.append(str(output))
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=timeout, check=False)
+        except subprocess.TimeoutExpired as exc:
             output.unlink(missing_ok=True)
-
+            raise RuntimeError(
+                f"Video compression exceeded the {timeout // 60}-minute processing limit. "
+                "Try a shorter clip or a larger target."
+            ) from exc
+        if result.returncode != 0 or not output.exists() or output.stat().st_size == 0:
+            last_error = (result.stderr or "FFmpeg could not encode this video.").strip()[-400:]
+            continue
+        if output.stat().st_size < target_bytes:
+            return output
+        last_error = f"Encode was {output.stat().st_size / 1048576:.2f} MB, above target."
+    output.unlink(missing_ok=True)
     if last_error:
-        raise RuntimeError("FFmpeg could not process this video: " + last_error)
-    raise ValueError(
-        "This video is too long or complex to fit under the selected size target. "
-        "Choose a larger target (5 or 10 MB), or use a shorter clip. "
-        "A 2 MB target is not realistic for every video, especially long clips."
-    )
+        raise ValueError(
+            "The fast compression attempts could not meet the selected target. "
+            + last_error + " Choose a larger target or trim the clip."
+        )
+    raise ValueError("This video cannot fit the selected size target. Choose a larger target or trim the clip.")
 
-def compress_pdf(data: bytes) -> bytes:
-    doc = fitz.open(stream=data, filetype="pdf")
+
+def compress_pdf(data: bytes, target_bytes: Optional[int] = None) -> bytes:
+    """Optimize a PDF and downsample embedded raster images when a target is supplied."""
+    original = fitz.open(stream=data, filetype="pdf")
     try:
-        out = doc.tobytes(garbage=4, deflate=True, clean=True, deflate_images=True, deflate_fonts=True)
+        optimized = original.tobytes(
+            garbage=4, deflate=True, clean=True, deflate_images=True, deflate_fonts=True
+        )
+        if target_bytes is None or len(optimized) < target_bytes:
+            return optimized
+        image_xrefs = set()
+        for page in original:
+            for image_info in page.get_images(full=True):
+                xref = image_info[0]
+                smask = image_info[1] if len(image_info) > 1 else 0
+                if xref > 0 and not smask:
+                    image_xrefs.add(xref)
+        if not image_xrefs:
+            return optimized
+        original.close()
+        best = optimized
+        for scale, quality in [(0.75, 72), (0.55, 62), (0.40, 52)]:
+            doc = fitz.open(stream=data, filetype="pdf")
+            try:
+                for page in doc:
+                    for info in page.get_images(full=True):
+                        xref = info[0]
+                        if xref not in image_xrefs:
+                            continue
+                        extracted = doc.extract_image(xref)
+                        if not extracted or not extracted.get("image"):
+                            continue
+                        try:
+                            with Image.open(io.BytesIO(extracted["image"])) as source:
+                                if source.width * source.height > MAX_IMAGE_PIXELS:
+                                    continue
+                                source.load()
+                                resized = source.convert("RGB")
+                                resized.thumbnail(
+                                    (max(1, int(source.width * scale)), max(1, int(source.height * scale))),
+                                    Image.Resampling.LANCZOS,
+                                )
+                                buffer = io.BytesIO()
+                                resized.save(buffer, format="JPEG", quality=quality, optimize=True)
+                                page.replace_image(xref, stream=buffer.getvalue())
+                        except (OSError, ValueError):
+                            continue
+                candidate = doc.tobytes(
+                    garbage=4, deflate=True, clean=True, deflate_images=True, deflate_fonts=True
+                )
+            finally:
+                doc.close()
+            if len(candidate) < len(best):
+                best = candidate
+            if len(best) < target_bytes:
+                return best
+        return best
     finally:
-        doc.close()
-    return out
+        try:
+            original.close()
+        except Exception:
+            pass
+
 
 def repack_office(data: bytes) -> bytes:
     """Repack an Office ZIP while bounding archive expansion and entry count."""
@@ -508,7 +591,7 @@ async def compress(file: UploadFile = File(...), target_mb: float = Form(2.0), o
                 out = source.read_bytes()
             else:
                 try:
-                    compress_video_file(source, output, ext, target_bytes)
+                    await run_in_threadpool(compress_video_file, source, output, ext, target_bytes)
                     out = output.read_bytes()
                 except ValueError as exc:
                     raise HTTPException(422, str(exc)) from exc
@@ -554,7 +637,7 @@ async def compress(file: UploadFile = File(...), target_mb: float = Form(2.0), o
                 output = source
             else:
                 try:
-                    output = compress_mp3_file(source, target_bytes)
+                    output = await run_in_threadpool(compress_mp3_file, source, target_bytes)
                 except ValueError as exc:
                     raise HTTPException(422, str(exc)) from exc
                 except RuntimeError as exc:
@@ -600,7 +683,7 @@ async def compress(file: UploadFile = File(...), target_mb: float = Form(2.0), o
         out = data
     elif input_ext in IMAGE_FORMATS:
         try:
-            out = compress_image(data, input_ext)
+            out = await run_in_threadpool(compress_image, data, input_ext, target_bytes)
         except (UnidentifiedImageError, OSError, ValueError) as exc:
             detail = str(exc) if isinstance(exc, ValueError) else "This image could not be processed. The file may be damaged or unsupported."
             raise HTTPException(422, detail) from exc
@@ -613,7 +696,7 @@ async def compress(file: UploadFile = File(...), target_mb: float = Form(2.0), o
             raise HTTPException(503, str(exc)) from exc
     elif ext == ".pdf":
         try:
-            out = compress_pdf(data)
+            out = await run_in_threadpool(compress_pdf, data, target_bytes)
         except Exception as exc:
             raise HTTPException(422, "This PDF could not be optimized. It may be damaged, encrypted, or unsupported.") from exc
     elif ext in OFFICE_EXTS:
