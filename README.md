@@ -1,6 +1,6 @@
-# Under2MB
+# Under2MB — Multi-format File Compression
 
-A FastAPI file compressor that attempts to reduce supported files to a chosen target size while retaining the original filename extension/container where supported.
+A FastAPI-based file compressor for video, audio, images, PDF and Office documents. Choose a target size, keep the original format where possible, and receive a verified download only when the output is actually below the selected limit.
 
 ## Supported formats
 
