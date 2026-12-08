@@ -77,7 +77,7 @@ INDEX = r"""<!doctype html>
 <script>
 const MAXVIDEO_MB=__MAXVIDEO_MB__;
 const MAXBUFFERED_MB=__MAXBUFFERED_MB__;
-const MAX_CLIENT_PIXELS=__MAX_IMAGE_PIXELS__;
+const MAX_CLIENT_PIXELS=__MAX_IMAGE_PIXELS_JS__;
 async function optimizeImageBeforeUpload(file,targetBytes){
   const ext=file.name.toLowerCase().split('.').pop();
   if(!['jpg','jpeg','png','webp'].includes(ext)||file.size<=targetBytes||file.size>80*1024*1024)return file;
@@ -140,7 +140,8 @@ if(selected.type.startsWith('image/')&&selected.size>targetBytes){
 }
 const fd=new FormData();fd.append('file',uploadFile,selected.name);fd.append('target_mb',targetInput.value);fd.append('output_format',outputFormatInput.value);
 const xhr=new XMLHttpRequest();xhr.open('POST','/api/compress');xhr.responseType='blob';
-xhr.upload.onprogress=e=>{if(e.lengthComputable){const pct=Math.round(e.loaded/e.total*100);label.textContent=pct<100?`Uploading… ${pct}%`:'Upload complete — compressing on the server…';const bar=progress.querySelector('span');if(bar)bar.style.width=pct+'%'}};
+const uploadStarted=performance.now();
+xhr.upload.onprogress=e=>{if(e.lengthComputable){const pct=Math.round(e.loaded/e.total*100);const elapsed=Math.max(.25,(performance.now()-uploadStarted)/1000);const mbps=(e.loaded/1048576)/elapsed;const remaining=Math.max(0,(e.total-e.loaded)/1048576);const eta=mbps>0?Math.ceil(remaining/mbps):0;label.textContent=pct<100?`Uploading… ${pct}% · ${mbps.toFixed(1)} MB/s · ~${eta}s left`:'Upload complete — compressing on the server…';const bar=progress.querySelector('span');if(bar)bar.style.width=pct+'%'}};
 xhr.upload.onload=()=>{label.textContent='Upload complete — compressing on the server…';showStatus('Your file is uploaded. Compression is in progress…')};
 xhr.onload=async()=>{
 try{
@@ -200,7 +201,7 @@ def home():
         .replace("MAXVIDEO_LIMIT", video_limit_label)
         .replace("MAXBUFFERED_LIMIT", buffered_limit_label)
         .replace("__MAX_IMAGE_PIXELS__", f"{MAX_IMAGE_PIXELS:,}")
-        .replace("__MAX_IMAGE_PIXELS__", str(MAX_IMAGE_PIXELS))
+        .replace("__MAX_IMAGE_PIXELS_JS__", str(MAX_IMAGE_PIXELS))
     )
     return HTMLResponse(page)
 
