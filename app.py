@@ -77,6 +77,36 @@ INDEX = r"""<!doctype html>
 <script>
 const MAXVIDEO_MB=__MAXVIDEO_MB__;
 const MAXBUFFERED_MB=__MAXBUFFERED_MB__;
+const MAX_CLIENT_PIXELS=__MAX_IMAGE_PIXELS__;
+async function optimizeImageBeforeUpload(file,targetBytes){
+  const ext=file.name.toLowerCase().split('.').pop();
+  if(!['jpg','jpeg','png','webp'].includes(ext)||file.size<=targetBytes||file.size>80*1024*1024)return file;
+  let bitmap;
+  try{bitmap=await createImageBitmap(file)}catch{return file}
+  try{
+    if(bitmap.width*bitmap.height>MAX_CLIENT_PIXELS)return file;
+    const canvas=document.createElement('canvas');
+    const ctx=canvas.getContext('2d',{alpha:ext==='png'});
+    const mime=ext==='jpg'||ext==='jpeg'?'image/jpeg':ext==='webp'?'image/webp':'image/png';
+    const qualities=mime==='image/png'?[undefined]:[0.86,0.76,0.66,0.56,0.46,0.36];
+    const scales=[1,0.85,0.7,0.55,0.4,0.3];
+    let best=null;
+    for(const scale of scales){
+      canvas.width=Math.max(1,Math.round(bitmap.width*scale));
+      canvas.height=Math.max(1,Math.round(bitmap.height*scale));
+      ctx.clearRect(0,0,canvas.width,canvas.height);
+      ctx.drawImage(bitmap,0,0,canvas.width,canvas.height);
+      for(const quality of qualities){
+        const blob=await new Promise(resolve=>canvas.toBlob(resolve,mime,quality));
+        if(!blob)continue;
+        if(!best||blob.size<best.size)best=blob;
+        if(blob.size<targetBytes)return new File([blob],file.name,{type:mime,lastModified:file.lastModified});
+      }
+    }
+    return best&&best.size<file.size?new File([best],file.name,{type:mime,lastModified:file.lastModified}):file;
+  }finally{bitmap.close?.()}
+}
+
 const VIDEO_EXTS=new Set(['.mp4','.mov','.m4v','.mkv','.webm','.avi']);
 function uploadLimitFor(file){
   const dot=file.name.lastIndexOf('.');
@@ -96,13 +126,19 @@ function setFile(f){if(!f)return;selected=f;document.querySelector('#filename').
 function clearFile(){selected=null;fileInput.value='';picked.style.display='none';statusBox.className='status';progress.style.display='none'}
 document.querySelector('#choose').onclick=()=>fileInput.click();drop.onclick=e=>{if(e.target.id!=='choose')fileInput.click()};fileInput.onchange=()=>setFile(fileInput.files[0]);document.querySelector('#remove').onclick=clearFile;
 for(const ev of ['dragenter','dragover'])drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.add('over')});for(const ev of ['dragleave','drop'])drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.remove('over')});drop.addEventListener('drop',e=>setFile(e.dataTransfer.files[0]));
-document.querySelector('#compress').onclick=()=>{
+document.querySelector('#compress').onclick=async()=>{
 if(!selected)return;
 const uploadLimit=uploadLimitFor(selected);
 if(selected.size>uploadLimit.bytes){showStatus(`This file exceeds the ${uploadLimit.label} upload limit for this format.`,'bad');return}
 const btn=document.querySelector('#compress'),label=document.querySelector('#progressLabel');
 btn.disabled=true;progress.style.display='block';label.textContent='Preparing upload…';showStatus('Uploading your file…');
-const fd=new FormData();fd.append('file',selected);fd.append('target_mb',targetInput.value);fd.append('output_format',outputFormatInput.value);
+let uploadFile=selected;
+const targetBytes=Number(targetInput.value)*1048576;
+if(selected.type.startsWith('image/')&&selected.size>targetBytes){
+  label.textContent='Optimizing image locally before upload…';
+  try{uploadFile=await optimizeImageBeforeUpload(selected,targetBytes)}catch{uploadFile=selected}
+}
+const fd=new FormData();fd.append('file',uploadFile,selected.name);fd.append('target_mb',targetInput.value);fd.append('output_format',outputFormatInput.value);
 const xhr=new XMLHttpRequest();xhr.open('POST','/api/compress');xhr.responseType='blob';
 xhr.upload.onprogress=e=>{if(e.lengthComputable){const pct=Math.round(e.loaded/e.total*100);label.textContent=pct<100?`Uploading… ${pct}%`:'Upload complete — compressing on the server…';const bar=progress.querySelector('span');if(bar)bar.style.width=pct+'%'}};
 xhr.upload.onload=()=>{label.textContent='Upload complete — compressing on the server…';showStatus('Your file is uploaded. Compression is in progress…')};
@@ -164,6 +200,7 @@ def home():
         .replace("MAXVIDEO_LIMIT", video_limit_label)
         .replace("MAXBUFFERED_LIMIT", buffered_limit_label)
         .replace("__MAX_IMAGE_PIXELS__", f"{MAX_IMAGE_PIXELS:,}")
+        .replace("__MAX_IMAGE_PIXELS__", str(MAX_IMAGE_PIXELS))
     )
     return HTMLResponse(page)
 
