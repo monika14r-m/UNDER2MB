@@ -68,6 +68,19 @@ Returns a small JSON status response for uptime checks:
 
 Returns the formats and limits currently configured by the running service. Use this endpoint instead of hard-coding upload limits in an external client. The response includes image output formats, supported extensions, target sizes, upload caps, the image pixel budget, and whether video processing requires FFmpeg.
 
+### `POST /api/pdf/merge`
+
+Merge 2–20 PDF files in the order supplied using a multipart form request. Send each source document as a repeated `files` field:
+
+```bash
+curl -X POST http://localhost:8000/api/pdf/merge \
+  -F "files=@chapter-1.pdf" \
+  -F "files=@chapter-2.pdf" \
+  --output merged.pdf
+```
+
+The endpoint preserves page content and carries links and annotations where supported by PyMuPDF. It rejects non-PDF filenames, malformed or password-protected documents, empty files, more than 20 inputs, and merged documents exceeding 500 pages. Combined input is bounded by `MAX_BUFFERED_UPLOAD_MB` (128 MB by default). The generated PDF is reopened and its page count is verified before it is returned. Responses include `X-Output-Filename`, `X-Output-Size`, and `Cache-Control: no-store`.
+
 ### `POST /api/compress`
 
 Send a multipart form request with:
