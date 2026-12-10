@@ -1,0 +1,121 @@
+import io
+
+import fitz
+import pytest
+from fastapi.testclient import TestClient
+
+import app as service
+
+
+client = TestClient(service.app)
+
+
+def make_pdf(*labels, password=None):
+    document = fitz.open()
+    for label in labels:
+        page = document.new_page()
+        page.insert_text((72, 72), label)
+    output = document.tobytes(
+        encryption=fitz.PDF_ENCRYPT_AES_256 if password else fitz.PDF_ENCRYPT_NONE,
+        owner_pw=password or "",
+        user_pw=password or "",
+    )
+    document.close()
+    return output
+
+
+def upload(files):
+    return client.post(
+        "/api/pdf/merge",
+        files=[
+            ("files", (name, io.BytesIO(payload), "application/pdf"))
+            for name, payload in files
+        ],
+    )
+
+
+def test_merge_returns_valid_pdf_with_pages_in_upload_order():
+    response = upload([
+        ("first.pdf", make_pdf("first page")),
+        ("second.pdf", make_pdf("second page", "third page")),
+    ])
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/pdf")
+    assert response.headers["x-output-filename"] == "merged.pdf"
+    assert response.headers["x-output-size"] == str(len(response.content))
+    assert response.headers["cache-control"] == "no-store"
+
+    merged = fitz.open(stream=response.content, filetype="pdf")
+    try:
+        assert merged.page_count == 3
+        text = [page.get_text() for page in merged]
+        assert "first page" in text[0]
+        assert "second page" in text[1]
+        assert "third page" in text[2]
+    finally:
+        merged.close()
+
+
+def test_merge_requires_at_least_two_files():
+    response = upload([("only.pdf", make_pdf("one"))])
+
+    assert response.status_code == 400
+    assert response.json()["detail"] == "Upload at least two PDF files to merge."
+
+
+def test_merge_rejects_non_pdf_extension():
+    response = upload([
+        ("first.pdf", make_pdf("one")),
+        ("notes.txt", b"not a PDF"),
+    ])
+
+    assert response.status_code == 415
+    assert "not a PDF file" in response.json()["detail"]
+
+
+def test_merge_rejects_corrupt_pdf():
+    response = upload([
+        ("first.pdf", make_pdf("one")),
+        ("broken.pdf", b"this is not a PDF"),
+    ])
+
+    assert response.status_code == 422
+    assert "valid PDF" in response.json()["detail"]
+
+
+def test_merge_rejects_password_protected_pdf():
+    response = upload([
+        ("first.pdf", make_pdf("one")),
+        ("locked.pdf", make_pdf("secret", password="test-password")),
+    ])
+
+    assert response.status_code == 422
+    assert "password-protected" in response.json()["detail"]
+
+
+def test_merge_enforces_combined_upload_limit(monkeypatch):
+    monkeypatch.setattr(service, "MAX_BUFFERED_UPLOAD_BYTES", 20)
+    monkeypatch.setattr(service, "MAX_BUFFERED_UPLOAD_MB", 1)
+
+    response = upload([
+        ("first.pdf", make_pdf("first page")),
+        ("second.pdf", make_pdf("second page")),
+    ])
+
+    assert response.status_code == 413
+    assert "Combined PDF uploads exceed" in response.json()["detail"]
+
+
+def test_merge_rejects_more_than_twenty_files():
+    files = [(f"{index}.pdf", make_pdf(str(index))) for index in range(21)]
+
+    response = upload(files)
+
+    assert response.status_code == 400
+    assert "maximum of 20" in response.json()["detail"]
+
+
+def test_merge_helper_rejects_single_document():
+    with pytest.raises(ValueError, match="at least two"):
+        service.merge_pdf_documents([make_pdf("only one")])
