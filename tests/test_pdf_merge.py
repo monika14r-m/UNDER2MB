@@ -119,3 +119,33 @@ def test_merge_rejects_more_than_twenty_files():
 def test_merge_helper_rejects_single_document():
     with pytest.raises(ValueError, match="at least two"):
         service.merge_pdf_documents([make_pdf("only one")])
+
+
+
+def test_merge_preserves_internal_links_and_annotations():
+    source = fitz.open()
+    first = source.new_page()
+    second = source.new_page()
+    first.insert_link({
+        "kind": fitz.LINK_GOTO,
+        "from": fitz.Rect(50, 50, 150, 90),
+        "page": 1,
+        "to": fitz.Point(72, 72),
+    })
+    annotation = second.add_text_annot((72, 100), "review note")
+    annotation.update()
+    payload = source.tobytes()
+    source.close()
+
+    merged_bytes = service.merge_pdf_documents([payload, make_pdf("final page")])
+    merged = fitz.open(stream=merged_bytes, filetype="pdf")
+    try:
+        assert merged.page_count == 3
+        links = merged[0].get_links()
+        assert len(links) == 1
+        assert links[0]["page"] == 1
+        annotations = list(merged[1].annots() or [])
+        assert len(annotations) == 1
+        assert annotations[0].info["content"] == "review note"
+    finally:
+        merged.close()
