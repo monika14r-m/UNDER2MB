@@ -9,7 +9,7 @@ This roadmap is deliberately phased. A feature is not complete because a button 
 - The deployed Render service starts `uvicorn app:app`; the FastAPI app in `app.py` serves the production UI and API.
 - Current public routes: `GET /health`, `GET /api/capabilities`, `GET /`, and `POST /api/compress`.
 - Current product is primarily a multi-format file compressor: image compression/conversion, PDF optimization, MP3/video compression, and Office archive repacking.
-- PDF functionality is currently compression only. There is no verified merge, split, page organization, conversion, OCR, watermark, signing, or redaction workflow yet.
+- PDF functionality includes compression and a verified API-level merge workflow (2–20 inputs, bounded upload size, encrypted/corrupt-file rejection, and output page-count verification). Split, page organization, conversion, OCR, watermark, signing, and redaction are not implemented yet.
 - The separate root `index.html` / `main.js` browser-only image compressor is not the deployed Render interface. Avoid maintaining two competing production implementations.
 - Existing test suite covers API validation, public endpoints, image conversion, MP3 streaming, and upload safety. CI is configured under `.github/workflows/tests.yml`.
 - Repository metadata reports a size of 264 KB. Keep the repository lightweight; do not commit generated binaries, sample personal documents, model files, or dependency caches.
