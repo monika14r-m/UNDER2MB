@@ -124,15 +124,17 @@ def test_merge_helper_rejects_single_document():
 
 def test_merge_preserves_internal_links_and_annotations():
     source = fitz.open()
-    first = source.new_page()
-    second = source.new_page()
-    first.insert_link({
+    source.new_page()
+    source.new_page()
+    # Adding pages invalidates previously returned Page handles in PyMuPDF.
+    # Reacquire pages from the document before creating links and annotations.
+    source[0].insert_link({
         "kind": fitz.LINK_GOTO,
         "from": fitz.Rect(50, 50, 150, 90),
         "page": 1,
         "to": fitz.Point(72, 72),
     })
-    annotation = second.add_text_annot((72, 100), "review note")
+    annotation = source[1].add_text_annot((72, 100), "review note")
     annotation.update()
     payload = source.tobytes()
     source.close()
