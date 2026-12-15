@@ -151,3 +151,64 @@ def test_merge_preserves_internal_links_and_annotations():
         assert annotations[0].info["content"] == "review note"
     finally:
         merged.close()
+
+
+
+def extract(payload, pages, filename="source.pdf"):
+    return client.post(
+        "/api/pdf/extract",
+        data={"pages": pages},
+        files={"file": (filename, io.BytesIO(payload), "application/pdf")},
+    )
+
+
+def test_extract_returns_requested_pages_in_requested_order():
+    response = extract(make_pdf("first", "second", "third"), "3,1-2")
+
+    assert response.status_code == 200
+    assert response.headers["x-output-filename"] == "extracted.pdf"
+    assert response.headers["cache-control"] == "no-store"
+    document = fitz.open(stream=response.content, filetype="pdf")
+    try:
+        assert document.page_count == 3
+        assert ["first" in document[i].get_text() for i in range(3)] == [False, True, False]
+        assert "third" in document[0].get_text()
+        assert "first" in document[1].get_text()
+        assert "second" in document[2].get_text()
+    finally:
+        document.close()
+
+
+@pytest.mark.parametrize("selection", ["", "0", "4", "3-1", "1,,2", "one", "1,1"])
+def test_extract_rejects_invalid_page_selections(selection):
+    response = extract(make_pdf("first", "second", "third"), selection)
+    assert response.status_code == 422
+
+
+def test_extract_rejects_non_pdf_extension():
+    response = extract(make_pdf("one"), "1", filename="notes.txt")
+    assert response.status_code == 415
+
+
+def test_extract_rejects_corrupt_pdf():
+    response = extract(b"not a PDF", "1")
+    assert response.status_code == 422
+
+
+def test_extract_rejects_password_protected_pdf():
+    response = extract(make_pdf("secret", password="test-password"), "1")
+    assert response.status_code == 422
+
+
+def test_extract_enforces_upload_limit(monkeypatch):
+    monkeypatch.setattr(service, "MAX_BUFFERED_UPLOAD_BYTES", 10)
+    monkeypatch.setattr(service, "MAX_BUFFERED_UPLOAD_MB", 1)
+    response = extract(make_pdf("page"), "1")
+    assert response.status_code == 413
+
+
+def test_extract_helper_rejects_duplicate_and_out_of_range_pages():
+    with pytest.raises(ValueError, match="more than once"):
+        service.parse_pdf_page_ranges("1,1", 2)
+    with pytest.raises(ValueError, match="between 1 and 2"):
+        service.parse_pdf_page_ranges("3", 2)
