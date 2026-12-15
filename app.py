@@ -179,7 +179,7 @@ def capabilities():
             "audio": [".mp3"],
             "video": sorted(VIDEO_EXTS),
             "documents": [".pdf"],
-            "pdf_tools": ["compress", "merge"],
+            "pdf_tools": ["compress", "merge", "extract"],
             "office": sorted(OFFICE_EXTS),
         },
         "max_upload_mb": MAX_UPLOAD_MB,
