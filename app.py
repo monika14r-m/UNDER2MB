@@ -788,7 +788,7 @@ async def compress(file: UploadFile = File(...), target_mb: float = Form(2.0), o
         )
     if input_ext in IMAGE_FORMATS and output_format != "original":
         try:
-            out = convert_compress_image(data, output_format, target_bytes)
+            out = await run_in_threadpool(convert_compress_image, data, output_format, target_bytes)
         except (UnidentifiedImageError, OSError, ValueError) as exc:
             raise HTTPException(422, str(exc) if isinstance(exc, ValueError) else "This image could not be processed. The file may be damaged or unsupported.") from exc
     elif len(data) < target_bytes:
@@ -814,7 +814,7 @@ async def compress(file: UploadFile = File(...), target_mb: float = Form(2.0), o
             raise HTTPException(422, "This PDF could not be optimized. It may be damaged, encrypted, or unsupported.") from exc
     elif ext in OFFICE_EXTS:
         try:
-            out = repack_office(data)
+            out = await run_in_threadpool(repack_office, data)
         except ValueError as exc:
             raise HTTPException(413, str(exc)) from exc
         except (zipfile.BadZipFile, KeyError, OSError, RuntimeError) as exc:
