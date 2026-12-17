@@ -179,7 +179,7 @@ def capabilities():
             "audio": [".mp3"],
             "video": sorted(VIDEO_EXTS),
             "documents": [".pdf"],
-            "pdf_tools": ["compress", "merge"],
+            "pdf_tools": ["compress", "merge", "extract"],
             "office": sorted(OFFICE_EXTS),
         },
         "max_upload_mb": MAX_UPLOAD_MB,
@@ -607,6 +607,63 @@ def merge_pdf_documents(documents: list[bytes]) -> bytes:
     return result
 
 
+def parse_pdf_page_ranges(value: str, page_count: int) -> list[int]:
+    """Parse 1-based comma-separated pages/ranges into zero-based page indices."""
+    import re
+
+    if not isinstance(value, str) or not value.strip() or len(value) > 1000:
+        raise ValueError("Provide page numbers or ranges, for example 1-3,5.")
+    selected = []
+    seen = set()
+    for part in value.split(","):
+        token = part.strip()
+        if not re.fullmatch(r"\d+(?:-\d+)?", token):
+            raise ValueError("Use comma-separated page numbers and ranges, for example 1-3,5.")
+        bounds = token.split("-")
+        start, end = int(bounds[0]), int(bounds[-1])
+        if start < 1 or end < start or end > page_count:
+            raise ValueError(f"Page selection must be between 1 and {page_count}, with ranges in ascending order.")
+        for page in range(start, end + 1):
+            if page in seen:
+                raise ValueError("A page cannot be selected more than once.")
+            seen.add(page)
+            selected.append(page - 1)
+            if len(selected) > 500:
+                raise ValueError("A maximum of 500 pages can be extracted at once.")
+    return selected
+
+
+def extract_pdf_pages(payload: bytes, page_ranges: str) -> bytes:
+    """Extract selected pages in requested order and verify the generated PDF."""
+    try:
+        source = fitz.open(stream=payload, filetype="pdf")
+    except Exception as exc:
+        raise ValueError("The uploaded file is not a valid PDF.") from exc
+    try:
+        if source.needs_pass:
+            raise ValueError("Password-protected PDFs cannot be extracted.")
+        if source.page_count == 0:
+            raise ValueError("The PDF contains no pages.")
+        pages = parse_pdf_page_ranges(page_ranges, source.page_count)
+        output = fitz.open()
+        try:
+            for page in pages:
+                output.insert_pdf(source, from_page=page, to_page=page, links=True, annots=True)
+            result = output.tobytes(garbage=4, deflate=True, clean=True)
+        finally:
+            output.close()
+    finally:
+        source.close()
+
+    check = fitz.open(stream=result, filetype="pdf")
+    try:
+        if check.page_count != len(pages):
+            raise ValueError("The extracted PDF failed page-count verification.")
+    finally:
+        check.close()
+    return result
+
+
 @app.post("/api/pdf/merge")
 async def merge_pdf(files: list[UploadFile] = File(...)):
     """Merge 2–20 PDFs, bounded by the configured in-memory upload limit."""
@@ -658,6 +715,48 @@ async def merge_pdf(files: list[UploadFile] = File(...)):
     finally:
         for uploaded in files:
             await uploaded.close()
+
+
+@app.post("/api/pdf/extract")
+async def extract_pdf(file: UploadFile = File(...), pages: str = Form(...)):
+    """Extract selected 1-based page numbers/ranges from one bounded PDF upload."""
+    try:
+        filename = safe_download_filename(file.filename)
+        if Path(filename).suffix.lower() != ".pdf":
+            raise HTTPException(415, f"{filename} is not a PDF file.")
+        chunks = []
+        uploaded_bytes = 0
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            uploaded_bytes += len(chunk)
+            if uploaded_bytes > MAX_BUFFERED_UPLOAD_BYTES:
+                raise HTTPException(
+                    413,
+                    f"PDF upload exceeds the {MAX_BUFFERED_UPLOAD_MB} MB processing limit.",
+                )
+            chunks.append(chunk)
+        if not chunks:
+            raise HTTPException(400, "The uploaded PDF is empty.")
+        try:
+            output = await run_in_threadpool(extract_pdf_pages, b"".join(chunks), pages)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(422, "The PDF pages could not be extracted. Check that the file is valid and unencrypted.") from exc
+        return Response(
+            content=output,
+            media_type="application/pdf",
+            headers={
+                "X-Output-Filename": "extracted.pdf",
+                "X-Output-Size": str(len(output)),
+                "Content-Disposition": 'attachment; filename="extracted.pdf"',
+                "Cache-Control": "no-store",
+            },
+        )
+    finally:
+        await file.close()
 
 
 @app.post("/api/compress")
