@@ -823,7 +823,7 @@ async def compress(file: UploadFile = File(...), target_mb: float = Form(2.0), o
             await file.close()
             if uploaded == 0:
                 raise HTTPException(400, "The uploaded file is empty.")
-            if uploaded < target_bytes:
+            if uploaded < target_bytes and output_format == "original":
                 output = source
             else:
                 try:
