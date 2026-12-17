@@ -62,16 +62,16 @@ INDEX = r"""<!doctype html>
 </head>
 <body><main class="wrap">
 <header class="top"><div class="brand">under<span>2</span>mb<span>.</span></div><div class="pill">PRIVATE · FORMAT-AWARE</div></header>
-<section class="hero"><div class="eyebrow">LESS WEIGHT. SAME FORMAT.</div><h1>Your files, <span style="color:var(--accent)">lighter.</span></h1><p>Compress supported files toward your chosen size, then download in the original file format. If a file can't reach the target safely, we'll tell you.</p></section>
+<section class="hero"><div class="eyebrow">LESS WEIGHT. SAME FORMAT.</div><h1>Your files, <span style="color:var(--accent)">lighter.</span></h1><p>Choose how small your file should be and pick an output format for supported images and videos. If a file can't reach the target safely, we'll tell you.</p></section>
 <section class="panel">
 <div class="drop" id="drop"><div><div class="upload-icon">↑</div><h2>Drop your file here</h2><p>or select a file from your device</p><button class="btn" id="choose" type="button">Choose file</button><div class="subtle">Videos up to MAXVIDEO_LIMIT · other files up to MAXBUFFERED_LIMIT · MP4, MOV, M4V, MKV, WEBM, AVI, MP3, PDF, JPG, PNG, WEBP, BMP, TIFF, DOCX, DOCM, PPTX, PPTM, XLSX, XLSM</div></div></div>
-<div class="actions" style="margin:0 0 14px"><label for="target" style="color:var(--muted);font-size:13px">Target maximum size</label><select id="target" style="background:#22242a;color:var(--text);border:1px solid var(--line);border-radius:10px;padding:10px 12px"><option value="0.5">500 KB</option><option value="1">1 MB</option><option value="2" selected>2 MB</option><option value="5">5 MB</option><option value="10">10 MB</option></select><label for="outputFormat" style="color:var(--muted);font-size:13px">Image output</label><select id="outputFormat" style="background:#22242a;color:var(--text);border:1px solid var(--line);border-radius:10px;padding:10px 12px"><option value="original">Keep original</option><option value="jpeg">JPG / JPEG</option><option value="png">PNG</option></select></div>
+<div class="actions" style="margin:0 0 14px"><label for="target" style="color:var(--muted);font-size:13px">Target maximum size</label><select id="target" style="background:#22242a;color:var(--text);border:1px solid var(--line);border-radius:10px;padding:10px 12px"><option value="0.5">500 KB</option><option value="1">1 MB</option><option value="2" selected>2 MB</option><option value="5">5 MB</option><option value="10">10 MB</option></select><label for="outputFormat" style="color:var(--muted);font-size:13px">Output format</label><select id="outputFormat" style="background:#22242a;color:var(--text);border:1px solid var(--line);border-radius:10px;padding:10px 12px"><option value="original">Keep original</option></select></div>
 <input id="file" type="file" accept=".mp3,.mp4,.mov,.m4v,.mkv,.webm,.avi,.pdf,.jpg,.jpeg,.png,.webp,.bmp,.tif,.tiff,.docx,.pptx,.xlsx,.docm,.pptm,.xlsm" hidden>
 <div id="picked" style="display:none"><div class="file-row"><div class="file-icon" id="ext">FILE</div><div class="file-info"><div class="file-name" id="filename"></div><div class="file-meta" id="filesize"></div></div><button class="remove" id="remove" title="Remove file" aria-label="Remove file">×</button></div>
 <div class="actions"><span class="subtle" style="margin:0">Target: under <span id="targetLabel">2 MB</span></span><button class="btn" id="compress">Compress file ↗</button></div></div>
 <div class="progress" id="progress"><span></span></div><div class="progress-label" id="progressLabel" aria-live="polite"></div><div class="status" id="status" role="status" aria-live="polite"></div>
 </section>
-<section class="features"><div class="feature"><span>↘</span><b>Format-aware</b><p>Downloads keep the original extension and file format.</p></div><div class="feature"><span>◎</span><b>Honest results</b><p>No fake success if a file remains above the size target.</p></div><div class="feature"><span>⌁</span><b>Short-lived processing</b><p>Files use temporary processing storage and are deleted after processing.</p></div></section>
+<section class="features"><div class="feature"><span>↘</span><b>Choose output format</b><p>Convert supported images and videos to the format you need.</p></div><div class="feature"><span>◎</span><b>Honest results</b><p>No fake success if a file remains above the size target.</p></div><div class="feature"><span>⌁</span><b>Short-lived processing</b><p>Files use temporary processing storage and are deleted after processing.</p></div></section>
 <div class="foot"><strong>Note:</strong> Not every file can be reduced below 2 MB without losing content or changing format. Office files may compress only slightly. Images that need processing are limited to __MAX_IMAGE_PIXELS__ decoded pixels; resize larger images before uploading. Avoid uploading sensitive documents to a public deployment.</div>
 </main>
 <script>
@@ -119,10 +119,21 @@ function uploadLimitFor(file){
 const fileInput=document.querySelector('#file'), drop=document.querySelector('#drop'), picked=document.querySelector('#picked'), statusBox=document.querySelector('#status'), progress=document.querySelector('#progress'), targetInput=document.querySelector('#target');
 const targetLabel=document.querySelector('#targetLabel'), outputFormatInput=document.querySelector('#outputFormat');
 targetInput.addEventListener('change',()=>{targetLabel.textContent=targetInput.value==='0.5'?'500 KB':targetInput.value+' MB'});
+function updateOutputFormats(file){
+  const dot=file.name.lastIndexOf('.'),ext=dot>=0?file.name.slice(dot).toLowerCase():'';
+  const imageExts=['.jpg','.jpeg','.png','.webp','.bmp','.tif','.tiff'];
+  const videoExts=['.mp4','.mov','.m4v','.mkv','.webm','.avi'];
+  let options=[['original','Keep original']];
+  if(imageExts.includes(ext))options=options.concat([['jpeg','JPG / JPEG'],['png','PNG'],['webp','WEBP']]);
+  else if(videoExts.includes(ext))options=options.concat([['mp4','MP4'],['webm','WEBM'],['mov','MOV']]);
+  outputFormatInput.innerHTML=options.map(x=>'<option value="'+x[0]+'">'+x[1]+'</option>').join('');
+  outputFormatInput.disabled=options.length===1;
+  outputFormatInput.value='original';
+}
 let selected=null;
 function fmt(n){if(n<1024)return n+' B';if(n<1048576)return (n/1024).toFixed(1)+' KB';return (n/1048576).toFixed(2)+' MB'}
 function showStatus(msg,kind=''){statusBox.className='status show '+kind;statusBox.textContent=msg}
-function setFile(f){if(!f)return;selected=f;document.querySelector('#filename').textContent=f.name;document.querySelector('#filesize').textContent=fmt(f.size);document.querySelector('#ext').textContent=(f.name.split('.').pop()||'FILE').slice(0,5).toUpperCase();picked.style.display='block';statusBox.className='status';const dot=f.name.lastIndexOf('.'),ext=dot>=0?f.name.slice(dot).toLowerCase():'';const isImage=['.jpg','.jpeg','.png','.webp','.bmp','.tif','.tiff'].includes(ext);outputFormatInput.disabled=!isImage;if(!isImage)outputFormatInput.value='original';const limit=uploadLimitFor(f);if(f.size>limit.bytes)showStatus(`This file is larger than the ${limit.label} upload limit for this format.`,'bad')}
+function setFile(f){if(!f)return;selected=f;document.querySelector('#filename').textContent=f.name;document.querySelector('#filesize').textContent=fmt(f.size);document.querySelector('#ext').textContent=(f.name.split('.').pop()||'FILE').slice(0,5).toUpperCase();picked.style.display='block';statusBox.className='status';updateOutputFormats(f);const limit=uploadLimitFor(f);if(f.size>limit.bytes)showStatus('This file is larger than the '+limit.label+' upload limit for this format.','bad')}
 function clearFile(){selected=null;fileInput.value='';picked.style.display='none';statusBox.className='status';progress.style.display='none'}
 document.querySelector('#choose').onclick=()=>fileInput.click();drop.onclick=e=>{if(e.target.id!=='choose')fileInput.click()};fileInput.onchange=()=>setFile(fileInput.files[0]);document.querySelector('#remove').onclick=clearFile;
 for(const ev of ['dragenter','dragover'])drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.add('over')});for(const ev of ['dragleave','drop'])drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.remove('over')});drop.addEventListener('drop',e=>setFile(e.dataTransfer.files[0]));
@@ -175,7 +186,8 @@ def capabilities():
     return {
         "formats": {
             "images": sorted(IMAGE_FORMATS.keys()),
-            "image_output_formats": ["original", "jpeg", "png"],
+            "image_output_formats": ["original", "jpeg", "png", "webp"],
+            "video_output_formats": ["original", "mp4", "webm", "mov"],
             "audio": [".mp3"],
             "video": sorted(VIDEO_EXTS),
             "documents": [".pdf"],
@@ -270,8 +282,8 @@ def compress_image(data: bytes, ext: str, target_bytes: Optional[int] = None) ->
 
 
 def convert_compress_image(data: bytes, output_format: str, target_bytes: int) -> bytes:
-    """Convert an image to JPEG or PNG and reduce dimensions/quality to meet a size target."""
-    fmt = "JPEG" if output_format == "jpeg" else "PNG"
+    """Convert an image to JPEG, PNG or WEBP and reduce it to the selected size target."""
+    fmt = {"jpeg": "JPEG", "png": "PNG", "webp": "WEBP"}[output_format]
     image = load_image_with_pixel_limit(data)
     if fmt == "JPEG" and image.mode not in ("RGB", "L"):
         # JPEG has no alpha channel; composite transparent pixels onto white.
@@ -287,7 +299,7 @@ def convert_compress_image(data: bytes, output_format: str, target_bytes: int) -
 
     # Try sensible quality levels first; progressively downscale only if needed.
     scales = [1.0, 0.85, 0.70, 0.55, 0.40, 0.30]
-    qualities = [88, 80, 72, 64, 55, 45, 35] if fmt == "JPEG" else [None]
+    qualities = [88, 80, 72, 64, 55, 45, 35] if fmt in {"JPEG", "WEBP"} else [None]
     for scale in scales:
         candidate = image
         if scale < 1:
@@ -297,6 +309,8 @@ def convert_compress_image(data: bytes, output_format: str, target_bytes: int) -
             output = io.BytesIO()
             if fmt == "JPEG":
                 candidate.save(output, format="JPEG", quality=quality, optimize=True, progressive=True)
+            elif fmt == "WEBP":
+                candidate.save(output, format="WEBP", quality=quality, method=5)
             else:
                 candidate.save(output, format="PNG", optimize=True, compress_level=9)
             result = output.getvalue()
@@ -765,29 +779,35 @@ async def compress(file: UploadFile = File(...), target_mb: float = Form(2.0), o
     if target_mb not in allowed_targets:
         raise HTTPException(400, "Choose a supported target size: 500 KB, 1 MB, 2 MB, 5 MB, or 10 MB.")
     target_bytes = int(target_mb * 1024 * 1024)
-    if output_format not in {"original", "jpeg", "png"}:
-        raise HTTPException(400, "Choose original format, JPG/JPEG, or PNG.")
+    if output_format not in {"original", "jpeg", "png", "webp", "mp4", "webm", "mov"}:
+        raise HTTPException(400, "Choose a supported output format.")
     name = safe_download_filename(file.filename)
-    ext = Path(name).suffix.lower()
-    input_ext = ext
-    if output_format != "original" and ext not in IMAGE_FORMATS:
-        raise HTTPException(400, "Format conversion is currently available for images only.")
-    if output_format == "jpeg":
-        ext = ".jpg"
-        name = str(Path(name).with_suffix(".jpg"))
-    elif output_format == "png":
-        ext = ".png"
-        name = str(Path(name).with_suffix(".png"))
+    input_ext = Path(name).suffix.lower()
+    ext = input_ext
+    image_outputs = {"jpeg": ".jpg", "png": ".png", "webp": ".webp"}
+    video_outputs = {"mp4": ".mp4", "webm": ".webm", "mov": ".mov"}
+    if output_format in image_outputs:
+        if input_ext not in IMAGE_FORMATS:
+            raise HTTPException(400, "JPG, PNG and WEBP conversion is available for image files only.")
+        ext = image_outputs[output_format]
+        name = str(Path(name).with_suffix(ext))
+    elif output_format in video_outputs:
+        if input_ext not in VIDEO_EXTS:
+            raise HTTPException(400, "MP4, WEBM and MOV conversion is available for video files only.")
+        ext = video_outputs[output_format]
+        name = str(Path(name).with_suffix(ext))
+    elif output_format != "original" and input_ext not in IMAGE_FORMATS and input_ext not in VIDEO_EXTS:
+        raise HTTPException(400, "This file type must keep its original format.")
     if ext not in SUPPORTED_EXTS:
         await file.close()
         raise HTTPException(415, f"Format {ext or '(no extension)'} is not supported for format-preserving compression yet.")
 
     # Large videos are written once to a short-lived work directory and returned as a file stream.
-    if ext in VIDEO_EXTS:
+    if input_ext in VIDEO_EXTS:
         import shutil
         import tempfile
         tmp = tempfile.mkdtemp(prefix="under2mb-video-")
-        source = Path(tmp) / ("input" + ext)
+        source = Path(tmp) / ("input" + input_ext)
         output = Path(tmp) / ("compressed" + ext)
         try:
             uploaded = 0
@@ -832,7 +852,7 @@ async def compress(file: UploadFile = File(...), target_mb: float = Form(2.0), o
     # MP3 is streamed to disk; other non-video formats remain memory-buffered.
     buffered_limit_bytes = min(MAX_UPLOAD_BYTES, MAX_BUFFERED_UPLOAD_BYTES)
     buffered_limit_mb = buffered_limit_bytes // (1024 * 1024)
-    if ext == ".mp3":
+    if input_ext == ".mp3":
         import shutil
         import tempfile
         tmp = tempfile.mkdtemp(prefix="under2mb-audio-")
@@ -885,12 +905,12 @@ async def compress(file: UploadFile = File(...), target_mb: float = Form(2.0), o
             f"Non-video files are limited to {buffered_limit_mb} MB because they are processed in memory. "
             f"Video uploads can use the {MAX_UPLOAD_MB} MB video limit.",
         )
-    if input_ext in IMAGE_FORMATS and output_format != "original":
+    if input_ext in IMAGE_FORMATS and output_format in image_outputs:
         try:
             out = await run_in_threadpool(convert_compress_image, data, output_format, target_bytes)
         except (UnidentifiedImageError, OSError, ValueError) as exc:
             raise HTTPException(422, str(exc) if isinstance(exc, ValueError) else "This image could not be processed. The file may be damaged or unsupported.") from exc
-    elif len(data) < target_bytes:
+    elif len(data) < target_bytes and output_format == "original":
         # Return unchanged data if already under target, preserving original format exactly.
         out = data
     elif input_ext in IMAGE_FORMATS:
