@@ -191,7 +191,7 @@ def capabilities():
             "audio": [".mp3"],
             "video": sorted(VIDEO_EXTS),
             "documents": [".pdf"],
-            "pdf_tools": ["compress", "merge", "extract"],
+            "pdf_tools": ["compress", "merge", "extract", "rotate"],
             "office": sorted(OFFICE_EXTS),
         },
         "max_upload_mb": MAX_UPLOAD_MB,
@@ -853,7 +853,7 @@ async def compress(file: UploadFile = File(...), target_mb: float = Form(2.0), o
         raise HTTPException(400, "Choose a supported target size: 500 KB, 1 MB, 2 MB, 5 MB, or 10 MB.")
     target_bytes = int(target_mb * 1024 * 1024)
     if output_format not in {"original", "jpeg", "png", "webp", "mp4", "webm", "mov"}:
-        raise HTTPException(400, "Choose a supported output format.")
+        raise HTTPException(400, "Choose original format, JPG/JPEG, or PNG; WEBP is supported too.")
     name = safe_download_filename(file.filename)
     input_ext = Path(name).suffix.lower()
     ext = input_ext
@@ -861,7 +861,7 @@ async def compress(file: UploadFile = File(...), target_mb: float = Form(2.0), o
     video_outputs = {"mp4": ".mp4", "webm": ".webm", "mov": ".mov"}
     if output_format in image_outputs:
         if input_ext not in IMAGE_FORMATS:
-            raise HTTPException(400, "JPG, PNG and WEBP conversion is available for image files only.")
+            raise HTTPException(400, "Format conversion is currently available for images only (JPG, PNG, or WEBP).")
         ext = image_outputs[output_format]
         name = str(Path(name).with_suffix(ext))
     elif output_format in video_outputs:
