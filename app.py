@@ -773,6 +773,79 @@ async def extract_pdf(file: UploadFile = File(...), pages: str = Form(...)):
         await file.close()
 
 
+def rotate_pdf_pages(payload: bytes, page_ranges: str, rotation_degrees: int) -> bytes:
+    """Rotate selected PDF pages clockwise by a supported quarter-turn."""
+    if isinstance(rotation_degrees, bool) or rotation_degrees not in {90, 180, 270}:
+        raise ValueError("Rotation must be 90, 180, or 270 degrees clockwise.")
+    try:
+        source = fitz.open(stream=payload, filetype="pdf")
+    except Exception as exc:
+        raise ValueError("The uploaded file is not a valid PDF.") from exc
+    try:
+        if source.needs_pass:
+            raise ValueError("Password-protected PDFs cannot be rotated.")
+        if source.page_count == 0:
+            raise ValueError("The PDF contains no pages.")
+        selected = parse_pdf_page_ranges(page_ranges, source.page_count)
+        expected_rotations = {}
+        for index in selected:
+            page = source[index]
+            expected = (page.rotation + rotation_degrees) % 360
+            page.set_rotation(expected)
+            expected_rotations[index] = expected
+        original_page_count = source.page_count
+        result = source.tobytes(garbage=4, deflate=True, clean=True)
+    finally:
+        source.close()
+    check = fitz.open(stream=result, filetype="pdf")
+    try:
+        if check.page_count != original_page_count:
+            raise ValueError("The rotated PDF failed page-count verification.")
+        for index, expected in expected_rotations.items():
+            if check[index].rotation != expected:
+                raise ValueError("The rotated PDF failed page-rotation verification.")
+    finally:
+        check.close()
+    return result
+
+
+@app.post("/api/pdf/rotate")
+async def rotate_pdf(file: UploadFile = File(...), pages: str = Form(...), rotation: int = Form(...)):
+    """Rotate selected pages clockwise by 90, 180, or 270 degrees."""
+    if rotation not in {90, 180, 270}:
+        raise HTTPException(400, "Choose a rotation of 90, 180, or 270 degrees clockwise.")
+    try:
+        filename = safe_download_filename(file.filename)
+        if Path(filename).suffix.lower() != ".pdf":
+            raise HTTPException(415, f"{filename} is not a PDF file.")
+        chunks = []
+        uploaded_bytes = 0
+        while True:
+            chunk = await file.read(1024 * 1024)
+            if not chunk:
+                break
+            uploaded_bytes += len(chunk)
+            if uploaded_bytes > MAX_BUFFERED_UPLOAD_BYTES:
+                raise HTTPException(413, f"PDF upload exceeds the {MAX_BUFFERED_UPLOAD_MB} MB processing limit.")
+            chunks.append(chunk)
+        if not chunks:
+            raise HTTPException(400, "The uploaded PDF is empty.")
+        try:
+            output = await run_in_threadpool(rotate_pdf_pages, b"".join(chunks), pages, rotation)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(422, "The PDF pages could not be rotated. Check that the file is valid and unencrypted.") from exc
+        return Response(content=output, media_type="application/pdf", headers={
+            "X-Output-Filename": "rotated.pdf",
+            "X-Output-Size": str(len(output)),
+            "Content-Disposition": 'attachment; filename="rotated.pdf"',
+            "Cache-Control": "no-store",
+        })
+    finally:
+        await file.close()
+
+
 @app.post("/api/compress")
 async def compress(file: UploadFile = File(...), target_mb: float = Form(2.0), output_format: str = Form("original")):
     allowed_targets = {0.5, 1.0, 2.0, 5.0, 10.0}
